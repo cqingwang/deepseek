@@ -65,6 +65,7 @@
     "overlay derived serve args",
     "site_serve business-parameter mapping",
     "parent model path remount",
+    "authenticated API readiness probe",
     "2 MiB defrag sweep",
     "BuildKit proxy build args"
   ],

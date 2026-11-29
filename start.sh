@@ -29,7 +29,8 @@ set +a
 
 [ "$ACTION" = "serve" ] || die "unsupported action: $ACTION (only serve)"
 for key in TARGET_CONTAINER_PREFIX HEAD_MANAGEMENT_IP WORKER_MANAGEMENT_IPS \
-           WORKER_RANKS PORT IMAGE IMAGE_ID MODEL_DIR MODEL_CONTAINER_PATH DS41F_CONFIG_FILE \
+           WORKER_RANKS PORT IMAGE IMAGE_ID MODEL_DIR MODEL_CONTAINER_PATH API_KEY \
+           DS41F_CONFIG_FILE \
            DS41F_MAX_NUM_SEQS DS41F_MAX_MODEL_LEN DS41F_MAX_NEW_TOKENS \
            DS41F_THINKING_TOKEN_BUDGET DS41F_MAX_NUM_BATCHED_TOKENS \
            DS41F_NUM_SPECULATIVE_TOKENS DS41F_MAX_IMAGES_PER_REQUEST \
@@ -170,12 +171,16 @@ run_on_node "spark-a" "$(render spark-a)" >/dev/null || die "spark-a: launch fai
 
 info "waiting for http://127.0.0.1:$PORT/v1/models"
 for _ in $(seq 1 360); do
-  if curl -fsS --max-time 3 "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 \
+    -H "Authorization: Bearer $API_KEY" \
+    "http://127.0.0.1:$PORT/v1/models" >/dev/null 2>&1; then
     break
   fi
   sleep 10
 done
-curl -fsS --max-time 5 "http://127.0.0.1:$PORT/v1/models" >/dev/null \
+curl -fsS --max-time 5 \
+  -H "Authorization: Bearer $API_KEY" \
+  "http://127.0.0.1:$PORT/v1/models" >/dev/null \
   || die "API did not become ready on port $PORT"
 
 info "switching every node to steady memguard"
