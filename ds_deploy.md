@@ -21,7 +21,7 @@
 | 派生值 | rows `48`；`long_prefill=16,336`；capture ladder `1..48`；pool blocks `36,962` |
 | 镜像 tag | `spark-ds41f:o<MMDD>`，本次 `spark-ds41f:o1129`；tag 已存在则 `o1129-2` |
 | 验收 | 2 次独立 boot；prose/code `c1,c2,c4` + prefill `32K..1M` 两次均值 ≥ 官方 99% |
-| 本站适配（非 vLLM 源） | `required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、`site_serve.py` 业务键映射、2 MiB defrag |
+| 本站适配（非 vLLM 源） | `required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、`site_serve.py` 业务键映射、2 MiB defrag、BuildKit 代理注入 |
 | 部署窗口中转 | Magpie `192.168.2.3:3001`：`DeepSeek` 已启用、`spark` 已关闭（2026-11-29 实测） |
 
 ## 1. 边界与原则
@@ -172,6 +172,7 @@ spark/config.yaml
 | `scripts/recipe.py` 派生参数重算 | christop 的 overlay 只改 argv 值，ladder/threshold 仍按 32 并发 | 8 并发时 capture ladder 必须是 1..48、threshold 16,336 | `render` 断言 48/16336；改回旧版为 192/16192 |
 | `scripts/site_serve.py` 业务键映射 | christop 的 `render` 不含 `--default-chat-template-kwargs`，`--override-generation-config` 也无 `max_new_tokens`/`thinking_token_budget` | 否则 `common`/`engines.christop` 的业务参数只写在 YAML 里，容器根本没消费 | `tests/test_site_serve.py`：映射前缺 flag/值为 1.0/1.0；映射后 `65536`/`32768`/`enable_thinking=false` |
 | `defragment_buddy_memory` 2 MiB 扫描 | christop 为旧版（仅 512 MiB） | 连续重启时把 unmovable pageblock 翻回 movable，避免 O13 归零 | 连续两次 stop/start，`O13` 不归零、启动不触发 buddy sponge 回退 |
+| BuildKit 代理注入 | 构建命令只把 proxy 放在宿主环境，BuildKit 的 `RUN pip` 实际直连 | 显式把 `HTTP(S)_PROXY/NO_PROXY` 转为 build args，避免 PyPI 半包 | `tests/test_build.py`：非空 proxy 进入 `proxy_build_args()`，空值不进入 |
 
 > 1126 已包含 `0656/0674/0679`（循环检测）、`0868`（decode RoPE）、`0869`（contiguous pool）、
 > `scripts/memguard.sh` 瞬时读重试（candidate-74 已含）。本次**不携带** candidate-77 的 `0872`：
@@ -895,7 +896,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - 让渡内存：`9,295,318,016 B（8.6569 GiB）`
 - 基线：官方 1126 的 vLLM tree `f3783b0e…`（742 patches，不含 post-tag `0872`）
 - 站点适配：`required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、
-  `site_serve` 业务键映射、2 MiB defrag
+  `site_serve` 业务键映射、2 MiB defrag、BuildKit 代理注入
 - 隔离：源码 `/opt/spark/christop`、容器 `christop-r{rank}`、assets `/opt/runtime_assets/christop`、
   env `.env.christop`、端口 `8891`、api_key `christop`
 - 门禁：API、tool_gate、determinism、release tests、loop detector、Responses 65536
@@ -906,7 +907,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 
 ### 源码与配置
 - [ ] christop 在 `release/1126`，工作区干净（`ds_deploy.md`、profile、修复已提交）
-- [ ] 6 项站点适配已补（含 `/30` 校验、派生参数重算、`site_serve` 映射），红→绿用例通过
+- [ ] 7 项站点适配已补（含 `/30` 校验、派生参数重算、`site_serve` 映射、BuildKit 代理注入），红→绿用例通过
 - [ ] vLLM 源码树保持 1126 原样，未混入 `0872` 或任何 deepseek/candidate-77 补丁
 - [ ] `.env.christop.example` 存在且 88 个固定键完整
 - [ ] `start.sh serve --dry-run` 四个 rank 都含 `--api-key christop`、`--port 8891`
@@ -985,7 +986,7 @@ site profile、`experiments/` 记录。
 ## 17. 执行顺序（一页流）
 
 ```text
-[本地] 6 项站点适配 + 单测 + doctor + dry-run 断言
+[本地] 7 项站点适配 + 单测 + doctor + dry-run 断言
    ↓
 [父级] config.yaml 新增 christop；deploy.sh/program.py/doctor.py/sync_to.sh 接入
    ↓

@@ -236,6 +236,8 @@ def rendered_plan(profile: str, lock: dict | None = None) -> list[str]:
             mock.patch.object(spark, "repository_revision", return_value="0" * 40), \
             mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
         os.environ.pop("GITHUB_TOKEN", None)
+        for key in spark.PROXY_BUILD_ARG_KEYS:
+            os.environ.pop(key, None)
         code = spark.command_build_image(argparse.Namespace(
             cluster_config=profile, tag=None, apply=False, max_compile_jobs=None))
     assert code == 0, output.getvalue()
@@ -580,6 +582,22 @@ class TorchWheelsTest(unittest.TestCase):
 
 
 class BuildResourcePolicyTest(unittest.TestCase):
+    def test_proxy_environment_is_explicit_in_build_args(self) -> None:
+        environment = {
+            "HTTPS_PROXY": "http://192.168.2.172:7890",
+            "HTTP_PROXY": "http://192.168.2.172:7890",
+            "NO_PROXY": "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8",
+            "ALL_PROXY": "",
+        }
+        self.assertEqual(
+            spark.proxy_build_args(environment),
+            {
+                "HTTPS_PROXY": "http://192.168.2.172:7890",
+                "HTTP_PROXY": "http://192.168.2.172:7890",
+                "NO_PROXY": "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8",
+            },
+        )
+
     def test_cap_preserves_cpu_sizing_and_memory_floor(self) -> None:
         with mock.patch.object(spark.os, "sched_getaffinity", return_value=set(range(24))):
             self.assertEqual(spark.compile_jobs(64), 5)

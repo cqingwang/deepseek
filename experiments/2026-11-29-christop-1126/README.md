@@ -27,6 +27,7 @@ vLLM 源码保持 1126 原样（742 patches，tree `f3783b0ec618`），**不携�
 4. `scripts/recipe.py`：overlay 修改并发后重算 capture ladder 与 long-prefill 阈值。
 5. `scripts/site_serve.py`：把 `common + engines.christop` 业务键映射到 vLLM 原生 argv。
 6. `spark_ds41f/cluster.py`：`defragment_buddy_memory` 增加 2 MiB 扫描。
+7. `spark_ds41f/build.py`：把宿主 proxy 显式注入 BuildKit，避免构建阶段 PyPI 半包。
 
 ## 8 并发固定 KV
 

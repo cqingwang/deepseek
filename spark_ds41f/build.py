@@ -96,6 +96,23 @@ DISPOSABLE_GIT_CONFIG = (
     ("maintenance.auto", "false"),
 )
 DISPOSABLE_GIT_ARGS = ("-c", "gc.auto=0", "-c", "maintenance.auto=false")
+PROXY_BUILD_ARG_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+)
+
+
+def proxy_build_args(environ: dict[str, str] | os._Environ[str] | None = None) -> dict[str, str]:
+    """Expose configured proxies to BuildKit without changing the Dockerfile."""
+    source = os.environ if environ is None else environ
+    return {
+        key: source[key]
+        for key in PROXY_BUILD_ARG_KEYS
+        if source.get(key)
+    }
 
 
 def init_disposable_git_repo(directory: Path) -> None:
@@ -1608,6 +1625,7 @@ def command_build_image(args: argparse.Namespace) -> int:
             "VLLM_COMPILE_JOBS": str(jobs),
             "VLLM_NVCC_THREADS": str(BUILD_NVCC_THREADS),
         }
+        build_args.update(proxy_build_args())
         if max_jobs is not None:
             nccl_jobs = min(BUILD_NCCL_JOBS, max_jobs)
             if isinstance(jobs, int):

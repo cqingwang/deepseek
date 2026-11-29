@@ -56,7 +56,8 @@
     "topology /30 validation",
     "overlay derived serve args",
     "site_serve business-parameter mapping",
-    "2 MiB defrag sweep"
+    "2 MiB defrag sweep",
+    "BuildKit proxy build args"
   ],
   "gates": {},
   "performance": {},
