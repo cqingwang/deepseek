@@ -51,7 +51,6 @@
     "released_to_host_bytes": 9295318016
   },
   "fixes": [
-    "0872 long-period reasoning block detector",
     "kv_capacity.required_kv_cache_bytes",
     "container.name_pattern",
     "topology /30 validation",

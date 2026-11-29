@@ -8,7 +8,8 @@
 
 ## 基线
 
-- 源码：`release/1126` = `spark-ds41f-1126`（annotated `8475efe3` → commit `890f8654`）
+- 源码：`release/1126` 基于官方 `spark-ds41f-1126`（annotated `8475efe3` → commit `890f8654`）；
+  本站适配提交 `d8e51615`
 - vLLM：`19f2c20ed4d6`，742 patches，tree `f3783b0ec618`
 - TileLang `2123e412ce22` / tree `741806c7`；TileKernels `66258df6175d` / tree `cb2fa41c`
 - sparknet `b01f350d061a` / tree `173940770627`；NCCL `73cf112295c3` / tree `6af10aa730a6`
@@ -17,11 +18,14 @@
 
 ## 与 1126 的差异（本次携带）
 
-1. vLLM `0872` 长周期 reasoning block detector（128..512 token，3 次重复）。
-2. `scripts/kv_capacity.py: required_kv_cache_bytes`：按 8 并发计算固定池。
-3. `container.name_pattern`：`christop-r{rank}` 多 rank 容器名。
-4. `scripts/topology.py`：站点 /30 点对点环网通过 sparknet 校验。
-5. `scripts/recipe.py`：overlay 修改并发后重算 capture ladder 与 long-prefill 阈值。
+vLLM 源码保持 1126 原样（742 patches，tree `f3783b0ec618`），**不携带 post-tag `0872`**。
+本站只改父级编排与 christop 自有脚本：
+
+1. `scripts/kv_capacity.py: required_kv_cache_bytes`：按 8 并发计算固定池。
+2. `container.name_pattern`：`christop-r{rank}` 多 rank 容器名。
+3. `scripts/topology.py`：站点 /30 点对点环网通过 sparknet 校验。
+4. `scripts/recipe.py`：overlay 修改并发后重算 capture ladder 与 long-prefill 阈值。
+5. `scripts/site_serve.py`：把 `common + engines.christop` 业务键映射到 vLLM 原生 argv。
 6. `spark_ds41f/cluster.py`：`defragment_buddy_memory` 增加 2 MiB 扫描。
 
 ## 8 并发固定 KV

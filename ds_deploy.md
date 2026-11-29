@@ -1,7 +1,8 @@
 # spark/christop 部署与验收计划（release/1126）
 
-> 日期：2026-11-29　状态：待执行
-> 源码：`spark/christop` 分支 `release/1126`（= 官方 tag `spark-ds41f-1126`，commit `890f8654`）
+> 日期：2026-11-29　状态：目标已接入，待构建/部署
+> 源码：`spark/christop` 分支 `release/1126`（官方 tag `spark-ds41f-1126` = commit `890f8654`；
+> 本站适配提交 `d8e51615`）
 > 部署形态：父级 `spark/deploy.sh` + christop 自带 `start.sh`/`stop.sh`（薄封装 `bin/spark render`）；
 > rsync 到 `spark-a:/opt/spark/christop`；
 > 四机 TP4 环网；镜像 `spark-ds41f:o1129`（二进制改动才重建）。
@@ -11,7 +12,8 @@
 
 | 项 | 取值 |
 | --- | --- |
-| 源码基线 | `offical` tag `spark-ds41f-1126`，commit `890f8654`（annotated tag `8475efe3`） |
+| 源码基线 | `offical` tag `spark-ds41f-1126`，commit `890f8654`（annotated tag `8475efe3`）；本站适配提交 `d8e51615` |
+| vLLM 基线 | 严格保持 1126 的 742 个补丁，tree `f3783b0ec61851ba481f6a3a316d0a76d0e171d8`；**不混入 post-tag `0872`** |
 | 部署目标 | 父级 engine `christop`，`engine_dir=christop`，远程 `/opt/spark/christop` |
 | 容器 | `christop-r0..3`，独立 runtime assets `/opt/runtime_assets/christop`（独立 JIT 缓存） |
 | 并发 | `max_request=8`，固定 KV **8,421,422,080 B（7.8431 GiB）** |
@@ -19,12 +21,13 @@
 | 派生值 | rows `48`；`long_prefill=16,336`；capture ladder `1..48`；pool blocks `36,962` |
 | 镜像 tag | `spark-ds41f:o<MMDD>`，本次 `spark-ds41f:o1129`；tag 已存在则 `o1129-2` |
 | 验收 | 2 次独立 boot；prose/code `c1,c2,c4` + prefill `32K..1M` 两次均值 ≥ 官方 99% |
-| 必带本地修复 | `0872` 长周期循环检测、`required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、`site_serve.py` 业务键映射、2 MiB defrag |
+| 本站适配（非 vLLM 源） | `required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、`site_serve.py` 业务键映射、2 MiB defrag |
+| 部署窗口中转 | Magpie `192.168.2.3:3001`：`DeepSeek` 已启用、`spark` 已关闭（2026-11-29 实测） |
 
 ## 1. 边界与原则
 
 1. **源码只认 christop**：launcher、环境模板、stop 脚本、site 适配全部落在 `spark/christop` 内；
-   不 `source` 任何 `spark/deepseek` 文件。
+   不 `source`、不复制任何 `spark/deepseek` 文件或 candidate 补丁。
 2. **父级仍是编排 SSOT**：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring` 唯一登记节点、
    接口、HCA、GID、/30 网段；各 target 只拥有自己的容器前缀、runtime assets、端口、镜像和业务参数。
 3. **二进制改动 vs 运行参数**：只有源码/依赖/镜像输入变化才重建镜像；业务参数、GLP、launcher 变化只
@@ -54,17 +57,29 @@
 与 `common` 业务键。这两个 target 互斥运行（同一组 GPU），`deploy.sh stop` 停全部已登记 target，
 `deploy.sh start --target=christop` 只起 christop。
 
+**独立性审计结论（2026-11-29）**：
+
+- `spark/config.yaml` 的 `engines.christop` 只读取 christop 的 `engine_dir`、env 模板、launcher、
+  profile、镜像 tag 和端口；`program.py` 的 `_christop_managed_env` 不读取 `engines.deepseek`。
+- `spark/doctor.py` 有独立 `validate_christop_target`，仅复用父级通用的环网拓扑校验，不使用
+  deepseek target 的镜像、端口、profile 或容器前缀。
+- 本文后续命令不复制、不指向、不修改 `spark/deepseek` 或 `candidate-77`；deepseek 只作为隔离
+  边界和回滚 target 出现在说明中。
+- 原先把 `0872` 列为“必带”会改变 1126 的 vLLM tree，现已删除；本次构建必须得到
+  `vllm.tree=f3783b0e…`。
+
 ## 2. 已核实事实（2026-11-29，供执行前复核）
 
 | 项 | 证据 | 结论 |
 | --- | --- | --- |
-| 分支/标签 | `git describe --exact-match HEAD` | `release/1126` 正好在 `spark-ds41f-1126` |
+| 分支/标签 | `git rev-parse HEAD` / `git rev-parse spark-ds41f-1126` | 适配提交 `d8e51615` 基于官方 tag commit `890f8654` |
 | 远端 | `git remote -v` | `offical=christopherowen/spark-ds41f`，`origin=cqingwang/deepseek` |
-| 官方 main | `git log offical/main` | 已前进到 candidate-77；**本次只认 tag 1126，不跟 main** |
+| 官方 main | `git log offical/main` | 已前进到 candidate-77；**本次只认 tag 1126，不跟 main、不搬 post-tag 补丁** |
 | 四机 | `ssh chan@192.168.2.{180,161,102,238}` | spark-a/b/c/d，head=spark-a |
-| 远程 christop | `ls /opt/spark` | 只有 `deepseek`，**无 christop**；需首次 rsync |
-| 远程镜像 | `docker image inspect spark-ds41f:1126` | 四机**均无 1126**；现有 `x1128/x1129` |
-| 当前运行 | `docker ps` | 仅 `pico-vision-encoder`；无 `deepseek-r*` 容器 |
+| 远程 christop | `test -x /opt/spark/christop/start.sh` | 四机已同步；`config/site.json` 与 `nodes-ring4.local.json` 已就位 |
+| 远程镜像 | `docker image inspect spark-ds41f:o1129` | 四机均无 `o1129`，待构建与分发 |
+| 当前运行 | `docker ps` | spark-a 仅 `pico-vision-encoder`；四机无 `christop-r*` / `deepseek-r*` 容器 |
+| Magpie | `ssh chan@192.168.2.3 magpie providers` | `DeepSeek ●`、`spark custom ○ switched off` |
 | 环网 | `ip -4 addr` | /30 双平面：`10.251.20.x`、`10.100.241.x`；GID index 3 |
 | 管理网 | `ip -4 addr` | `wlP9s9` 192.168.2.x；parent 用它做 GLOO/NCCL/TP socket |
 | 内核 | `uname -r` / `getconf PAGESIZE` | `7.0.0-1019-nvidia-64k` / 65536 |
@@ -74,7 +89,7 @@
 | 本地 Python | `python3 --version` | 3.9.6 无法解析 `cluster.py`（PEP 701）；**用 3.14** |
 | 远程 Python | `python3 --version` | 3.12.3，可解析 |
 | 代理 | `curl -x` | `192.168.2.172:7890`（Mac）与 `192.168.2.3:7890` 均 200 |
-| 构建内存 | `free -g` | spark-a 当前 avail 16G（pico 在跑）；stop 后复核 ≥64G |
+| 构建内存 | `MemAvailable` | 四机 15.4 / 18.3 / 17.7 / 17.1 GiB；构建前必须停 pico/其他计算负载并复核 ≥64 GiB |
 
 ## 3. 目标形态（多 target 共享环网）
 
@@ -122,7 +137,7 @@ spark/config.yaml
 | --- | ---: | --- |
 | `start.sh` | ~170 | 读受管 env → 校验固定模板键齐全 → 停旧 memguard → 预置 startup guard → 按 rank 0..3 执行渲染后的 argv → 等 API → 切 steady guard |
 | `stop.sh` | ~60 | 四机停 memguard、`docker rm -f christop-r0..3`，head 校验端口无应答 |
-| `scripts/site_serve.py` | ~250 | 把 `common` / `engines.christop` 的业务键映射到 vLLM 原生 flag（见 §4 第 7 项） |
+| `scripts/site_serve.py` | ~250 | 把 `common` / `engines.christop` 的业务键映射到 vLLM 原生 flag（见 §4） |
 | `.env.christop.example` | 88 键 | 容器环境白名单，由 `config/cluster.json` 的 tp4-ring 解析结果生成；`start.sh` 拒绝缺键的受管 env |
 
 关键点：
@@ -143,14 +158,14 @@ spark/config.yaml
 > christop 的 `render` 直接读 `config/cluster.json` + site profile，argv 只有一份来源。
 > `site_serve.py` 也只读 christop 自己的 `state/config.json` 与 `DS41F_*` 变量，不引用任何 deepseek 文件。
 
-## 4. 与官方 1126 的差异（必须携带的本地修复）
+## 4. 官方 1126 基线与本站适配
 
-官方 tag 1126 = candidate-74（vLLM `0001..0869`，742 patches）。以下为 1126 之后的官方/本地修复，
-本次必须补进 christop，且每条都要有红→绿用例：
+官方 tag 1126 = candidate-74（vLLM `0001..0869`，742 patches，tree
+`f3783b0ec61851ba481f6a3a316d0a76d0e171d8`）。本次不修改 vLLM 源码树，只携带站点适配；
+每条站点适配都要有红→绿用例：
 
 | 修复 | 现状 | 作用 | 红→绿用例 |
 | --- | --- | --- | --- |
-| vLLM `0872` 长周期 reasoning block detector | 1126 基线无；官方 candidate-77 引入 | 检测 128..512 token 重复块，命中后强制结束 thinking | 镜像内 `tests/v1/core/test_repetition_detection.py`：先因无 `long_block` 失败，补丁后 `("long_block",238,3)` 通过 |
 | `kv_capacity.required_kv_cache_bytes` | christop 1126 无（官方 1126 也没有） | 按 `max_request×resident+prefill+1` 计算最小固定池，落实“8 并发固定申请” | `tests/test_kv_capacity.py`：8 并发断言 `8,421,422,080`；函数缺失先 RED |
 | `container.name_pattern` | christop 1126 无 | 多 rank 容器名 `christop-r{rank}`，供 doctor/bench 读取 | `tests/test_doctor.py`：profile 含 `name_pattern` 不再报 unknown key |
 | `scripts/topology.py` `/30` 校验 | christop 1126 只接受 /24 | 本站环网是 /30 点对点；否则 doctor 报 “must name its cable's IPv4 /24 network” | `topology.problems(profile, nodes)` 对 /30 节点图返回 `[]`；改回旧版先报 3 条 ERROR |
@@ -158,8 +173,9 @@ spark/config.yaml
 | `scripts/site_serve.py` 业务键映射 | christop 的 `render` 不含 `--default-chat-template-kwargs`，`--override-generation-config` 也无 `max_new_tokens`/`thinking_token_budget` | 否则 `common`/`engines.christop` 的业务参数只写在 YAML 里，容器根本没消费 | `tests/test_site_serve.py`：映射前缺 flag/值为 1.0/1.0；映射后 `65536`/`32768`/`enable_thinking=false` |
 | `defragment_buddy_memory` 2 MiB 扫描 | christop 为旧版（仅 512 MiB） | 连续重启时把 unmovable pageblock 翻回 movable，避免 O13 归零 | 连续两次 stop/start，`O13` 不归零、启动不触发 buddy sponge 回退 |
 
-> 已包含、无需再补：`0656/0674/0679`（循环检测）、`0868`（decode RoPE）、`0869`（contiguous pool）、
-> `scripts/memguard.sh` 瞬时读重试（candidate-74 已含）。
+> 1126 已包含 `0656/0674/0679`（循环检测）、`0868`（decode RoPE）、`0869`（contiguous pool）、
+> `scripts/memguard.sh` 瞬时读重试（candidate-74 已含）。本次**不携带** candidate-77 的 `0872`：
+> 它会改变 vLLM tree 和镜像 provenance，属于后续独立 candidate，不属于纯净 1126 部署。
 
 ## 5. 配置口径
 
@@ -294,7 +310,7 @@ engines:
 | GLP | GLP 文件、alpha、generation defaults | 否 |
 | launcher/env | `start.sh`、`scripts/site_serve.py`、`.env.christop.example`、`stop.sh` | 否 |
 | 父级 image tag/ID | `spark/config.yaml` 的 `image`/`image_id` | 否 |
-| 携带 `0872` | vLLM patch 增加 | 是 |
+| 任何 vLLM patch（含 `0872`） | 改变 `expected_labels.vllm.tree` | 是；但**不属于本次 1126 部署** |
 
 ## 6. 部署前检查
 
@@ -673,7 +689,7 @@ curl -fsS -H 'Authorization: Bearer christop' http://127.0.0.1:8891/v1/models
 | KV 固定池 | `required_kv_cache_bytes` 不存在 → AttributeError | 8 并发返回 `8,421,422,080`；32 并发返回 `17,716,740,096` |
 | argv 映射 | launcher 仍输出 32/192/16192 | 输出 8/48/16336/8421422080 |
 | 业务键不泄漏 | `DS41F_MAX_NUM_SEQS` 出现在容器 Env | 仅 argv 出现，Env 无 |
-| 0872 检测器 | 镜像内 `long_block` 断言失败 | `("long_block",238,3)`、`force_thinking_end=True` |
+| vLLM 基线完整性 | 混入 post-tag `0872` 会改变 tree，doctor/build provenance 拒绝 | labels 为 `vllm.tree=f3783b0e…`；1126 自带循环检测测试通过 |
 | name_pattern | doctor 报 unknown container key | profile 解析通过，四机按 rank 命名 |
 | 模型/GLP | 容器挂载空 hub 或 GLP 缺失 | 权重可加载、GLP 启动行存在 |
 | 业务键映射 | `render` 原始 argv：`--override-generation-config {"temperature":1.0,"top_p":1.0}`、无 `--default-chat-template-kwargs` | `site_serve.py` 后：`max_new_tokens=65536`、`thinking_token_budget=32768`、`enable_thinking=false` |
@@ -717,19 +733,18 @@ ssh chan@192.168.2.180 '
 ### 11.4 release tests（镜像内）
 
 - 1126 官方参考：174 文件 `12,082 passed / 356 skipped / 0 failed`。
-- 携带 `0872` 后必须额外包含并跑：
+- 必须包含并跑 1126 自带的：
   `tests/v1/core/test_repetition_detection.py`、`tests/v1/worker/test_gpu_thinking_budget.py`。
 - 记录 manifest 与 verdict 到 `experiments/2026-11-29-christop-1126/validation/release-tests/`。
 
-### 11.5 循环与输出预算（携带 0872 后）
+### 11.5 循环与输出预算（1126 自带 `0656/0674/0679`）
 
 ```bash
 ssh chan@192.168.2.180 '
   docker exec christop-r0 python3 -c "
 from vllm.v1.core.sched.utils import detect_thinking_loop
-block=list(range(1000,1238))
-assert detect_thinking_loop(block*3)==(\"long_block\",238,3)
-print(\"loop detector OK\")"'
+assert detect_thinking_loop([44, 48] * 12) == (\"contiguous_short\", 2, 12)
+print(\"1126 loop detector OK\")"'
 ```
 
 Responses API `max_output_tokens=65536` 必须 `status=completed`、`incomplete_details=null`；
@@ -878,7 +893,8 @@ spark/christop/experiments/2026-11-29-christop-1126/
   `max_num_batched_tokens=16384`、`thinking_token_budget=32768`、`reasoning_effort=50`
 - 派生：KV `8,421,422,080`、rows `48`、long-prefill `16,336`、capture ladder、pool blocks `36,962`
 - 让渡内存：`9,295,318,016 B（8.6569 GiB）`
-- 修复清单：`0872`、`required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、
+- 基线：官方 1126 的 vLLM tree `f3783b0e…`（742 patches，不含 post-tag `0872`）
+- 站点适配：`required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、
   `site_serve` 业务键映射、2 MiB defrag
 - 隔离：源码 `/opt/spark/christop`、容器 `christop-r{rank}`、assets `/opt/runtime_assets/christop`、
   env `.env.christop`、端口 `8891`、api_key `christop`
@@ -890,7 +906,8 @@ spark/christop/experiments/2026-11-29-christop-1126/
 
 ### 源码与配置
 - [ ] christop 在 `release/1126`，工作区干净（`ds_deploy.md`、profile、修复已提交）
-- [ ] 7 项本地修复已补（含 `/30` 校验、派生参数重算、`site_serve` 映射），红→绿用例通过
+- [ ] 6 项站点适配已补（含 `/30` 校验、派生参数重算、`site_serve` 映射），红→绿用例通过
+- [ ] vLLM 源码树保持 1126 原样，未混入 `0872` 或任何 deepseek/candidate-77 补丁
 - [ ] `.env.christop.example` 存在且 88 个固定键完整
 - [ ] `start.sh serve --dry-run` 四个 rank 都含 `--api-key christop`、`--port 8891`
 - [ ] `config/site.json`=`tp4-ring`，`nodes-ring4.local.json` head=`192.168.2.180`
@@ -908,7 +925,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - [ ] `build prepare/check` 通过
 - [ ] `spark-ds41f:o1129` 构建成功，labels 与 `expected_labels` 一致
 - [ ] 四机 image ID 一致（a→b→c→d 分发）
-- [ ] 镜像内含 `0872` 与两个定向测试
+- [ ] 镜像 `vllm.tree=f3783b0e…`，并含 `test_repetition_detection.py` / `test_gpu_thinking_budget.py`
 
 ### 运行
 - [ ] Magpie（192.168.2.3:3001）已启用 `DeepSeek`、关闭 `spark`，再执行 stop/start
@@ -923,7 +940,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - [ ] `tool_gate` 80/80
 - [ ] determinism 0 token / 0 logprob
 - [ ] release tests 0 failed；`test_repetition_detection.py` 通过
-- [ ] loop detector `("long_block",238,3)`
+- [ ] 1126 loop detector `("contiguous_short",2,12)`
 - [ ] Responses `max_output_tokens=65536` → `completed`、`incomplete_details=null`
 
 ### 性能
@@ -956,7 +973,7 @@ ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh start --target=deepseek'
 | 受管 env 键完整性 | 启动器 `container_env_rows()` 比对模板 | `start.sh` 的 `missing` 比对 + `site_serve.py` 必填校验 | 否 |
 | KV 固定池 | `kv_capacity.required_kv_cache_bytes` | 同一算法，但由 christop 自己的 `scripts/site_serve.py` 调用 | 算法相同，文件独立 |
 | 8 并发派生 | `site_common_serve_rows` 算 rows/threshold | `site_serve.py` + `recipe._recompute_derived_serve_args` | 否 |
-| 循环检测 | vLLM `0656/0674/0679`（+ 官方 `0872`） | 1126 自带前三个，补 `0872` | 补丁来源官方 |
+| 循环检测 | vLLM `0656/0674/0679`（x1129 另带 `0872`） | 1126 自带 `0656/0674/0679`，不携带 `0872` | 否 |
 | 启动顺序 | rank 1..3 → rank 0 | 同 | 否（各自脚本） |
 | 内存守卫 | `scripts/memguard-start.sh` | 复用同一脚本（上游文件，非 target 代码） | 是（上游脚本） |
 | 停服务 | `stop.sh` + `deploy.sh stop` | 同形，但容器前缀 `christop-` | 否 |
@@ -968,7 +985,7 @@ site profile、`experiments/` 记录。
 ## 17. 执行顺序（一页流）
 
 ```text
-[本地] 7 项修复 + 单测 + doctor + dry-run 断言
+[本地] 6 项站点适配 + 单测 + doctor + dry-run 断言
    ↓
 [父级] config.yaml 新增 christop；deploy.sh/program.py/doctor.py/sync_to.sh 接入
    ↓
@@ -995,7 +1012,7 @@ site profile、`experiments/` 记录。
 
 已删除：x1128/x1129 历史与 32 并发验收配方、`tp3-triangle` N/A 讨论、deepseek 子模块专属路径、
 deepseek `start-tp4.sh` 的 77 项内嵌 argv、旧 12.4 的固定结果表（改为本轮模板）、
-`bge` 手工 target 长说明（保留一句“bge/inkling 手动控制”）。
+post-tag `0872` 补丁、`bge` 手工 target 长说明（保留一句“bge/inkling 手动控制”）。
 
 保留并强化：stop→start、二进制/参数二分、`docker save|load` 环序分发、代理、红→绿参数消费、
 两轮性能均值、部署记录落盘。
