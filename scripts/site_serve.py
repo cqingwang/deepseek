@@ -18,6 +18,7 @@ way the parent launcher does, without reading any other target's source:
   reasoning_effort            -> --default-chat-template-kwargs.reasoning_effort
   max_images_per_request      -> --limit-mm-per-prompt.image
   api_key                     -> --api-key
+  MODEL_DIR / MODEL_CONTAINER_PATH -> the model bind mount and vLLM model path
 
 The KV pool is derived, not copied: ``required_kv_cache_bytes`` gives the
 smallest block-aligned pool for ``max_request`` concurrent requests at
@@ -80,6 +81,7 @@ SITE_ENV_KEYS = (
     "NCCL_IB_SUBNET_PREFIX_LEN",
     "NCCL_IB_GID_INDEX",
 )
+MODEL_MOUNT_TARGETS = ("/models", "/blobs", "/hub")
 
 
 def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str]:
@@ -117,9 +119,64 @@ def _set(argv: list[str], flag: str, value: str) -> list[str]:
     return args
 
 
+def apply_model_mount(
+    argv: list[str],
+    host_model_dir: str,
+    container_model_path: str,
+    image: str,
+) -> list[str]:
+    """Use the parent-selected model directory instead of the recipe's hub snapshot."""
+    host_model_dir = host_model_dir.strip()
+    container_model_path = container_model_path.strip()
+    image = image.strip()
+    if not host_model_dir.startswith("/"):
+        raise ParameterError(f"MODEL_DIR must be absolute, got {host_model_dir!r}")
+    if not container_model_path.startswith("/"):
+        raise ParameterError(
+            f"MODEL_CONTAINER_PATH must be absolute, got {container_model_path!r}")
+    try:
+        image_at = argv.index(image)
+    except ValueError as error:
+        raise ParameterError(f"IMAGE {image!r} is absent from the rendered docker command") from error
+    if image_at + 1 >= len(argv):
+        raise ParameterError("rendered docker command has no model argument after IMAGE")
+
+    host_model_root = str(Path(host_model_dir).parent)
+    container_model_root = str(Path(container_model_path).parent)
+    rendered = list(argv)
+    rendered[image_at + 1] = container_model_path
+
+    rebuilt: list[str] = []
+    replaced = False
+    index = 0
+    while index < len(rendered):
+        token = rendered[index]
+        if token not in {"--volume", "-v"} or index + 1 >= len(rendered):
+            rebuilt.append(token)
+            index += 1
+            continue
+        spec = rendered[index + 1]
+        parts = spec.split(":")
+        target = parts[1] if len(parts) >= 2 else ""
+        if target not in MODEL_MOUNT_TARGETS:
+            rebuilt.extend([token, spec])
+            index += 2
+            continue
+        if not replaced:
+            rebuilt.extend([token, f"{host_model_root}:{container_model_root}:ro"])
+            replaced = True
+        index += 2
+    if not replaced:
+        raise ParameterError("rendered docker command has no model mount to replace")
+    return rebuilt
+
+
 def business_params(environ: dict[str, str]) -> dict[str, str]:
     """The DS41F_* keys the parent writes, validated."""
     required = (
+        "MODEL_DIR",
+        "MODEL_CONTAINER_PATH",
+        "IMAGE",
         "DS41F_MAX_NUM_SEQS",
         "DS41F_MAX_MODEL_LEN",
         "DS41F_MAX_NEW_TOKENS",
@@ -216,6 +273,12 @@ def render(
     template["reasoning_effort"] = effort
 
     rendered = apply_site_environment(list(argv), params.get("_site", {}))
+    rendered = apply_model_mount(
+        rendered,
+        params["MODEL_DIR"],
+        params["MODEL_CONTAINER_PATH"],
+        params["IMAGE"],
+    )
     rendered = _set(rendered, "--max-model-len", str(length))
     rendered = _set(rendered, "--max-num-seqs", str(streams))
     rendered = _set(rendered, "--max-num-batched-tokens", str(batched))

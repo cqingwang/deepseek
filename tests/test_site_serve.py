@@ -36,6 +36,9 @@ def params(**overrides):
         "DS41F_MAX_IMAGES_PER_REQUEST": "67",
         "DS41F_DEFAULT_ENABLE_THINKING": "false",
         "DS41F_REASONING_EFFORT": "50",
+        "MODEL_DIR": "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "MODEL_CONTAINER_PATH": "/models/DeepSeek-V4.1-Flash-1017",
+        "IMAGE": "spark-ds41f:o1129",
         "API_KEY": "christop",
         "_site": {},
     }
@@ -49,7 +52,17 @@ def value(argv, flag):
 
 class SiteServeTest(unittest.TestCase):
     def setUp(self):
-        self.base = rendered(None)["serve_args"]
+        self.base = [
+            "docker", "run", "-d", "--volume", "/old/hub:/hub:ro",
+            "spark-ds41f:o1129", *rendered(None)["serve_args"],
+        ]
+
+    def test_parent_model_path_replaces_the_recipe_hub_snapshot(self):
+        argv = site_serve.render(self.base, params(), MODEL)
+        image_at = argv.index("spark-ds41f:o1129")
+        self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1017")
+        self.assertIn("/opt/models/deepseek-ai:/models:ro", argv)
+        self.assertNotIn("/old/hub:/hub:ro", argv)
 
     def test_eight_streams_get_the_computed_pool_and_derived_rows(self):
         argv = site_serve.render(self.base, params(), MODEL)

@@ -4,6 +4,7 @@
   "source": {
     "branch": "release/1126",
     "commit": "890f8654",
+    "site_commit": "0038bcc3",
     "tag": "spark-ds41f-1126",
     "vllm_revision": "19f2c20ed4d64ae22bd009ceacadd85e2a81e354",
     "vllm_tree": "f3783b0ec61851ba481f6a3a316d0a76d0e171d8",
@@ -14,8 +15,15 @@
   },
   "image": {
     "tag": "spark-ds41f:o1129",
-    "id": null,
-    "nodes": {}
+    "id": "sha256:7ae0a4ca7c2d2f40fd78537638d33d8a91aa812449bd503ad870dab04fa48b40",
+    "size_bytes": 27248247060,
+    "min_build_mem_available_gib": 81.0,
+    "nodes": {
+      "spark-a": "sha256:7ae0a4ca7c2d2f40fd78537638d33d8a91aa812449bd503ad870dab04fa48b40",
+      "spark-b": "sha256:7ae0a4ca7c2d2f40fd78537638d33d8a91aa812449bd503ad870dab04fa48b40",
+      "spark-c": "sha256:7ae0a4ca7c2d2f40fd78537638d33d8a91aa812449bd503ad870dab04fa48b40",
+      "spark-d": "sha256:7ae0a4ca7c2d2f40fd78537638d33d8a91aa812449bd503ad870dab04fa48b40"
+    }
   },
   "business": {
     "max_request": 8,
@@ -56,6 +64,7 @@
     "topology /30 validation",
     "overlay derived serve args",
     "site_serve business-parameter mapping",
+    "parent model path remount",
     "2 MiB defrag sweep",
     "BuildKit proxy build args"
   ],
