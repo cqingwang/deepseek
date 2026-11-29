@@ -1,0 +1,122 @@
+"""The parent's business parameters, mapped onto christop's own serve argv.
+
+These are the contract tests the deployment plan's "RED before GREEN" steps run:
+each one fails on the recipe's raw argv (32 streams, 16.5 GiB pool, no
+``--default-chat-template-kwargs``) and passes once ``scripts/site_serve.py``
+maps ``common``/``engines.<target>`` onto the native vLLM flags.
+"""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import recipe  # noqa: E402
+import site_serve  # noqa: E402
+
+PROFILE = "experiments/2026-11-29-christop-1126/tp4-ring.json"
+MODEL = json.loads((ROOT / "state/config.json").read_text())
+
+
+def rendered(argv):
+    return recipe.resolve(json.loads((ROOT / "config/cluster.json").read_text()), "tp4-ring")
+
+
+def params(**overrides):
+    values = {
+        "DS41F_MAX_NUM_SEQS": "8",
+        "DS41F_MAX_MODEL_LEN": "1048576",
+        "DS41F_MAX_NEW_TOKENS": "65536",
+        "DS41F_THINKING_TOKEN_BUDGET": "32768",
+        "DS41F_MAX_NUM_BATCHED_TOKENS": "16384",
+        "DS41F_NUM_SPECULATIVE_TOKENS": "5",
+        "DS41F_MAX_IMAGES_PER_REQUEST": "67",
+        "DS41F_DEFAULT_ENABLE_THINKING": "false",
+        "DS41F_REASONING_EFFORT": "50",
+        "API_KEY": "christop",
+        "_site": {},
+    }
+    values.update(overrides)
+    return values
+
+
+def value(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+class SiteServeTest(unittest.TestCase):
+    def setUp(self):
+        self.base = rendered(None)["serve_args"]
+
+    def test_eight_streams_get_the_computed_pool_and_derived_rows(self):
+        argv = site_serve.render(self.base, params(), MODEL)
+        self.assertEqual(value(argv, "--max-num-seqs"), "8")
+        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "8421422080")
+        self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "48")
+        self.assertEqual(value(argv, "--long-prefill-token-threshold"), "16336")
+        self.assertEqual(json.loads(value(argv, "--compilation-config"))["cudagraph_capture_sizes"],
+                         recipe.capture_sizes(48))
+
+    def test_business_limits_reach_the_native_flags(self):
+        argv = site_serve.render(self.base, params(), MODEL)
+        self.assertEqual(value(argv, "--max-model-len"), "1048576")
+        self.assertEqual(value(argv, "--max-num-batched-tokens"), "16384")
+        self.assertEqual(value(argv, "--limit-mm-per-prompt"), '{"image":67}')
+        generation = json.loads(value(argv, "--override-generation-config"))
+        self.assertEqual(generation["max_new_tokens"], 65536)
+        self.assertEqual(generation["thinking_token_budget"], 32768)
+        template = json.loads(value(argv, "--default-chat-template-kwargs"))
+        self.assertIs(template["enable_thinking"], False)
+        self.assertEqual(template["reasoning_effort"], 50)
+        self.assertEqual(value(argv, "--api-key"), "christop")
+
+    def test_thirty_two_streams_keep_the_upstream_pool(self):
+        argv = site_serve.render(self.base, params(DS41F_MAX_NUM_SEQS="32"), MODEL)
+        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "17716740096")
+        self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "192")
+
+    def test_bad_business_values_are_refused(self):
+        cases = {
+            "DS41F_MAX_NUM_SEQS": "0",
+            "DS41F_THINKING_TOKEN_BUDGET": "65536",
+            "DS41F_DEFAULT_ENABLE_THINKING": "maybe",
+            "DS41F_REASONING_EFFORT": "101",
+            "DS41F_NUM_SPECULATIVE_TOKENS": "x",
+        }
+        for key, raw in cases.items():
+            with self.subTest(key=key), self.assertRaises(site_serve.ParameterError):
+                site_serve.render(self.base, params(**{key: raw}), MODEL)
+
+    def test_site_environment_overrides_the_recipe_defaults(self):
+        """The recipe carries the upstream /24 cable network and socket interface;
+        the parent derives this site's values (a /30 ring, wlP9s9) and they must win."""
+        argv = site_serve.apply_site_environment([
+            "docker", "run", "-d", "--env", "GLOO_SOCKET_IFNAME=enP7s7",
+            "--env", "TP_SOCKET_IFNAME=enP7s7", "--env", "NCCL_SOCKET_IFNAME=enP7s7",
+            "--env", "NCCL_IB_SUBNET_PREFIX_LEN=24", "--env", "NCCL_IB_GID_INDEX=3",
+            "--env", "VLLM_HOST_IP=192.168.2.180", "spark-ds41f:o1129",
+        ], {
+            "GLOO_SOCKET_IFNAME": "wlP9s9",
+            "TP_SOCKET_IFNAME": "wlP9s9",
+            "NCCL_SOCKET_IFNAME": "wlP9s9",
+            "NCCL_IB_SUBNET_PREFIX_LEN": "30",
+            "NCCL_IB_GID_INDEX": "3",
+        })
+        env = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1]
+               for i, token in enumerate(argv[:-1]) if token == "--env"}
+        self.assertEqual(env["NCCL_IB_SUBNET_PREFIX_LEN"], "30")
+        self.assertEqual(env["GLOO_SOCKET_IFNAME"], "wlP9s9")
+        self.assertEqual(env["TP_SOCKET_IFNAME"], "wlP9s9")
+        self.assertEqual(env["NCCL_SOCKET_IFNAME"], "wlP9s9")
+        self.assertEqual(env["VLLM_HOST_IP"], "192.168.2.180")
+
+    def test_missing_managed_key_is_named(self):
+        with self.assertRaisesRegex(site_serve.ParameterError, "DS41F_MAX_NUM_SEQS"):
+            site_serve.business_params({"API_KEY": "deepseek"})
+
+
+if __name__ == "__main__":
+    unittest.main()

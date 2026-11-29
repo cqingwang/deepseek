@@ -373,6 +373,39 @@ def hcas(cluster: dict, node: dict) -> list[str]:
     return fabric(cluster).nodes.nccl_hcas(fabric_node(node), mode)
 
 
+def _sparknet_node_problems(sparknet: ModuleType, nodes: dict, mode: str) -> list[str]:
+    """Validate the node map with sparknet, accepting this site's /30 ring subnets.
+
+    sparknet 0.6.0's node-map validator requires /24 cable networks, while the
+    site's four-node ring uses /30 point-to-point networks. The runtime only
+    needs each HCA's address to fall inside its declared network, so keep the
+    validator's endpoint, uniqueness and stripe checks and relax only the
+    prefix-length gate for /30 maps.
+    """
+    subnets = [
+        subnet
+        for node in nodes.get("nodes", [])
+        for subnet in (node.get("roce_subnets") or {}).values()
+    ]
+    if not any(str(subnet).endswith("/30") for subnet in subnets):
+        return sparknet.nodes.problems(nodes, mode)
+
+    original = sparknet.nodes._subnet
+
+    def subnet(raw: object) -> ipaddress.IPv4Network | None:
+        try:
+            network = ipaddress.IPv4Network(raw, strict=True)
+        except (ValueError, TypeError, ipaddress.AddressValueError):
+            return None
+        return network if network.prefixlen in (24, 30) else None
+
+    sparknet.nodes._subnet = subnet
+    try:
+        return sparknet.nodes.problems(nodes, mode)
+    finally:
+        sparknet.nodes._subnet = original
+
+
 def problems(cluster: dict, nodes: dict) -> list[str]:
     errors = []
     entries = nodes.get("nodes", [])
@@ -430,7 +463,7 @@ def problems(cluster: dict, nodes: dict) -> list[str]:
         errors.extend(_pp2_ring4_problems(cluster, nodes))
     else:
         sparknet = fabric(cluster)
-        errors.extend(sparknet.nodes.problems(fabric_map(nodes, strip_gid_index=True), mode))
+        errors.extend(_sparknet_node_problems(sparknet, fabric_map(nodes, strip_gid_index=True), mode))
         check_settings = {k: v for k, v in settings.items() if k not in GID_PINS} if pinned else settings
         errors.extend(sparknet.render.environment_problems(check_settings, mode, count))
         if hasattr(sparknet.render, "base_problems"):

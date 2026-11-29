@@ -789,6 +789,24 @@ class OverlayTest(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(SystemExit, message):
                 recipe.overlay({"extends": {}, "serve_options": options}, base)
 
+    def test_serve_options_recompute_the_capture_ladder_and_prefill_threshold(self):
+        """Changing the stream count must move the derived rows with it: the CUDA-graph
+        ladder ends at streams x (1 + drafts), and the long-prefill threshold leaves a
+        whole chunk of decode rows."""
+        base = recipe.resolve(load("config/cluster.json"), "tp4-ring")
+        arm = {
+            "extends": {"config": "config/cluster.json", "shape": "tp4-ring"},
+            "serve_options": {"--max-num-seqs": "8"},
+        }
+        cluster = recipe.overlay(arm, base)
+        args = cluster["serve_args"]
+        self.assertEqual(args[args.index("--max-cudagraph-capture-size") + 1], "48")
+        compilation = json.loads(args[args.index("--compilation-config") + 1])
+        self.assertEqual(compilation["cudagraph_capture_sizes"], recipe.capture_sizes(48))
+        self.assertEqual(args[args.index("--long-prefill-token-threshold") + 1], "16336")
+        self.assertEqual(base["serve_args"][base["serve_args"].index("--max-cudagraph-capture-size") + 1],
+                         "192")
+
     def test_r6m_changes_only_its_own_settings_over_r6l(self):
         spark = load_spark()
         r6l = load("experiments/2026-10-14-r6l/r6l-release.json")

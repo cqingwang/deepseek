@@ -286,7 +286,7 @@ def node_runtime_problems(
 ) -> list[str]:
     problems: list[str] = []
     repo = repository_path(cluster)
-    name = cluster["container"]["name"]
+    name = container_name(cluster, node)
     try:
         remote_revision, remote_origin, dirty = remote_repository_state(cluster, nodes, node)
     except RuntimeError as error:
@@ -672,6 +672,11 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
     On GB10 UMA, clean VFS page-cache and dentry pages scattered across 2 MiB
     pageblocks consume ``MemFree`` and block ``kcompactd`` from coalescing
     ``>= 2 MiB`` contiguous physical blocks before ``cuMemCreate`` weight loading.
+    A 2 MiB hugepage sweep runs first to flip ``MIGRATE_UNMOVABLE`` 512 MiB
+    pageblocks left behind by ``cuMemCreate`` back to ``MIGRATE_MOVABLE`` before
+    compaction and the 512 MiB hugepage sweep; without that flip, SLUB sprays
+    unreclaimable slabs across the empty ``Unmovable`` pageblocks and collapses
+    ``O13`` to 0 across restarts.
     Runs only after any existing serving container has stopped and before rank launch.
     """
     if not target_nodes:
@@ -685,12 +690,19 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
             "-n",
             "sh",
             "-c",
-            "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; "
+            "sync; echo 3 > /proc/sys/vm/drop_caches; "
+            "if [ -w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages ]; then "
+            "hp2m=$(awk '/^MemFree:/{v=int(($2-4194304)/2048); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+            "if [ -n \"$hp2m\" ] && [ \"$hp2m\" -gt 0 ] 2>/dev/null; then "
+            "echo \"$hp2m\" > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
+            "echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
+            "fi; fi; "
+            "echo 1 > /proc/sys/vm/compact_memory; "
             "if [ -w /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages ]; then "
             "for _pass in 1 2; do "
-            "o13=$(awk '/Node 0, zone[[:space:]]+Normal/{print $NF}' /proc/buddyinfo 2>/dev/null); "
-            "if [ -n \"$o13\" ] && [ \"$o13\" -gt 0 ] 2>/dev/null; then "
-            "echo \"$o13\" > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
+            "hp512=$(awk '/^MemFree:/{v=int(($2-4194304)/524288); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+            "if [ -n \"$hp512\" ] && [ \"$hp512\" -gt 0 ] 2>/dev/null; then "
+            "echo \"$hp512\" > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
             "echo 0 > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
             "fi; "
             "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
@@ -709,7 +721,7 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
 
 def wait_for_api(cluster: dict, nodes: dict) -> None:
     head = next(node for node in nodes["nodes"] if node["head"])
-    name = cluster["container"]["name"]
+    name = container_name(cluster, head)
     url = cluster["deployment"]["ready_url"]
     timeout = int(cluster["deployment"]["ready_timeout_seconds"])
     deadline = time.monotonic() + timeout
@@ -783,7 +795,7 @@ def wait_for_api(cluster: dict, nodes: dict) -> None:
     raise RuntimeError(f"API did not become ready within {timeout}s{suffix}")
 
 
-def memguard_settings(cluster: dict, phase: str, mode: str = "running") -> list[str]:
+def memguard_settings(cluster: dict, phase: str, mode: str = "running", node: dict | None = None) -> list[str]:
     """The guard's container, phase, threshold (GiB), interval, container wait
     (seconds), mode and warn line (GiB, 0 for none), from the resolved configuration:
     an arm overlay or a recipe has no such fields of its own, so the guard never reads
@@ -798,7 +810,7 @@ def memguard_settings(cluster: dict, phase: str, mode: str = "running") -> list[
     else:
         raise ValueError(f"memguard phase must be startup or steady, not {phase!r}")
     warn_gib = host.get("memguard_warn_gib", 0) if phase == "steady" else 0
-    return [cluster["container"]["name"], phase, *(str(value) for value in values), mode, str(warn_gib)]
+    return [container_name(cluster, node), phase, *(str(value) for value in values), mode, str(warn_gib)]
 
 
 def start_memguard(
@@ -810,7 +822,7 @@ def start_memguard(
     prelaunch: bool = False,
 ) -> None:
     script = f"{repository_path(cluster)}/scripts/memguard-start.sh"
-    arguments = [script, *memguard_settings(cluster, phase, "prelaunch" if prelaunch else "running")]
+    arguments = [script, *memguard_settings(cluster, phase, "prelaunch" if prelaunch else "running", node)]
     result = run_ssh(nodes, node, *arguments)
     if result.returncode:
         detail = result.stderr.strip() or result.stdout.strip()
@@ -849,8 +861,8 @@ def preserve_failed_start_logs(
     destination = base / f"{stamp}-{cluster['container']['name']}"
     destination.mkdir(parents=True, exist_ok=False)
 
-    name = cluster["container"]["name"]
     for node in started:
+        name = container_name(cluster, node)
         state = run_ssh(nodes, node, "docker", "inspect", name)
         logs = remote_shell(
             nodes,
@@ -876,16 +888,15 @@ def restore_containers(
     backups: dict[str, str],
     started: list[dict],
 ) -> None:
-    name = cluster["container"]["name"]
     for node in nodes["nodes"]:
         stop_memguard(cluster, nodes, node)
     for node in started:
-        run_ssh(nodes, node, "docker", "rm", "--force", name)
+        run_ssh(nodes, node, "docker", "rm", "--force", container_name(cluster, node))
     for node in deployment_order(nodes):
         backup = backups.get(node["name"])
         if not backup:
             continue
-        renamed = run_ssh(nodes, node, "docker", "rename", backup, name)
+        renamed = run_ssh(nodes, node, "docker", "rename", backup, container_name(cluster, node))
         if renamed.returncode:
             print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
             continue
@@ -897,7 +908,7 @@ def restore_containers(
                 file=sys.stderr,
             )
             continue
-        start_result = run_ssh(nodes, node, "docker", "start", name)
+        start_result = run_ssh(nodes, node, "docker", "start", container_name(cluster, node))
         if start_result.returncode:
             stop_memguard(cluster, nodes, node)
             print(f"WARN: {node['name']}: could not restart previous container", file=sys.stderr)
@@ -953,7 +964,7 @@ def live_engine(cluster: dict, nodes: dict) -> dict | None:
 
     Raises RuntimeError when the head node cannot be reached."""
     head = head_node(nodes)
-    result = run_ssh(nodes, head, "docker", "inspect", cluster["container"]["name"])
+    result = run_ssh(nodes, head, "docker", "inspect", container_name(cluster, head))
     if result.returncode == 255:
         raise RuntimeError(f"cannot reach {head['name']} to inspect the live engine: {result.stderr.strip()}")
     if result.returncode and "permission denied" in result.stderr.lower() and "docker.sock" in result.stderr:
@@ -1025,7 +1036,6 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    name = cluster["container"]["name"]
     order = deployment_order(nodes)
     planned = engine_shape(expected_command(cluster, head_node(nodes)))
     try:
@@ -1095,6 +1105,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         if args.replace:
             def replace(node: dict) -> tuple[str | None, str | None]:
                 """Stop and keep one node's old container; return (backup, error)."""
+                name = container_name(cluster, node)
                 exists = run_ssh(nodes, node, "docker", "inspect", name)
                 if exists.returncode:
                     return None, None
@@ -1201,7 +1212,6 @@ def command_cluster_start(args: argparse.Namespace) -> int:
 def command_cluster_stop(args: argparse.Namespace) -> int:
     require_named_profile(args)
     cluster, nodes, _ = configuration(args)
-    name = cluster["container"]["name"]
     action = "stop and remove" if args.remove else "stop"
     covered = engine_shape(expected_command(cluster, head_node(nodes)))["nodes"]
     refusal = None
@@ -1216,7 +1226,7 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
         # Stopping is the safe direction: an unreachable head does not block it.
         print(f"WARN: {error}")
     for node in nodes["nodes"]:
-        print(f"{node['name']}: {action} exact container {name} and stop its memguard")
+        print(f"{node['name']}: {action} exact container {container_name(cluster, node)} and stop its memguard")
     if not args.apply:
         if refusal:
             print(f"--apply would refuse: {refusal}")
@@ -1232,6 +1242,7 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
         if memguard_is_active(cluster, nodes, node):
             detail = guard.stderr.strip() or "unit remains active"
             return [], [f"{node['name']}: could not stop memguard: {detail}"]
+        name = container_name(cluster, node)
         exists = run_ssh(nodes, node, "docker", "inspect", name)
         if exists.returncode:
             return [f"{node['name']}: {name} is already absent"], []

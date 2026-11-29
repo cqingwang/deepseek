@@ -1,0 +1,73 @@
+{
+  "status": "planned",
+  "date": "2026-11-29",
+  "source": {
+    "branch": "release/1126",
+    "commit": "890f8654",
+    "tag": "spark-ds41f-1126",
+    "vllm_revision": "19f2c20ed4d64ae22bd009ceacadd85e2a81e354",
+    "vllm_tree": "f3783b0ec61851ba481f6a3a316d0a76d0e171d8",
+    "tilelang_tree": "741806c7357102130a149cdcae2a5f22678eab67",
+    "tile_kernels_tree": "cb2fa41c8af290204c81c547ed678ebf957cca53",
+    "sparknet_tree": "1739407706277142da7a12c95fca3c503c8cb11c",
+    "nccl_tree": "6af10aa730a64fcee8781d62340a9c9184e79469"
+  },
+  "image": {
+    "tag": "spark-ds41f:o1129",
+    "id": null,
+    "nodes": {}
+  },
+  "business": {
+    "max_request": 8,
+    "max_token": 1048576,
+    "max_tokens": 65536,
+    "max_num_batched_tokens": 16384,
+    "thinking_token_budget": 32768,
+    "reasoning_effort": 50,
+    "default_thinking": false,
+    "master_port": 25000
+  },
+  "derived": {
+    "kv_cache_memory_bytes": 8421422080,
+    "rows": 48,
+    "long_prefill_token_threshold": 16336,
+    "pool_blocks": 36962,
+    "capture_sizes": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      8,
+      12,
+      16,
+      20,
+      24,
+      28,
+      32,
+      40,
+      48
+    ],
+    "released_to_host_bytes": 9295318016
+  },
+  "fixes": [
+    "0872 long-period reasoning block detector",
+    "kv_capacity.required_kv_cache_bytes",
+    "container.name_pattern",
+    "topology /30 validation",
+    "overlay derived serve args",
+    "site_serve business-parameter mapping",
+    "2 MiB defrag sweep"
+  ],
+  "gates": {},
+  "performance": {},
+  "runtime": {},
+  "isolation": {
+    "source": "/opt/spark/christop",
+    "container_prefix": "christop",
+    "runtime_assets": "/opt/runtime_assets/christop",
+    "env_file": ".env.christop",
+    "port": 8891,
+    "api_key": "christop"
+  }
+}

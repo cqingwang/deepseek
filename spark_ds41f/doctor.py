@@ -311,7 +311,9 @@ def qualified_recipe_problems(cluster: dict, nodes: dict, upstreams: dict) -> li
     return warnings
 
 
-CONTAINER_KEYS = frozenset(("name", "image", "expected_labels", "docker_run_args", "mounts"))
+CONTAINER_KEYS = frozenset(
+    ("name", "name_pattern", "image", "expected_labels", "docker_run_args", "mounts")
+)
 
 
 def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
@@ -1532,10 +1534,10 @@ def live_doctor(cluster: dict, nodes: dict) -> list[str]:
     trial = json.loads(trial_path.read_text()) if trial_path.exists() else None
     kernel_inventories = {}
     corrections = []
-    name = cluster["container"]["name"]
     kernel_profile = cluster.get("host", {}).get("kernel")
     drm_carveout = drm_carveout_enabled(cluster)
     for node in nodes["nodes"]:
+        name = container_name(cluster, node)
         desktop = remote_shell(nodes, node, DESKTOP_QUERY)
         if desktop.returncode == 255:
             detail = desktop.stderr.strip() or f"cannot connect to {ssh_target(nodes, node)}"
@@ -2029,9 +2031,9 @@ def weight_fragmentation_findings(cluster: dict, nodes: dict, commands: bool = F
 
 def command_status(args: argparse.Namespace) -> int:
     cluster, nodes, _ = configuration(args)
-    name = cluster["container"]["name"]
     failed = False
     for node in nodes["nodes"]:
+        name = container_name(cluster, node)
         result = run_ssh(
             nodes,
             node,

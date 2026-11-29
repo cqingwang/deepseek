@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Render the parent site's business parameters onto christop's own serve argv.
+
+christop's ``bin/spark render`` produces the recipe/site profile's argv. The
+parent ``spark/config.yaml`` still owns the site's business limits
+(``common.max_request``/``max_token``/``max_tokens``/``max_num_batched_tokens``/
+``default_thinking``/``reasoning_effort`` and ``engines.<target>.*``). Those are
+not vLLM flags of the same name, so this maps them to the native CLI values the
+way the parent launcher does, without reading any other target's source:
+
+  max_request                 -> --max-num-seqs
+  max_token                   -> --max-model-len
+  max_tokens                  -> --override-generation-config.max_new_tokens
+  thinking_token_budget       -> --override-generation-config.thinking_token_budget
+  max_num_batched_tokens     -> --max-num-batched-tokens
+  num_speculative_tokens     -> --speculative-config.num_speculative_tokens
+  default_thinking            -> --default-chat-template-kwargs.enable_thinking
+  reasoning_effort            -> --default-chat-template-kwargs.reasoning_effort
+  max_images_per_request      -> --limit-mm-per-prompt.image
+  api_key                     -> --api-key
+
+The KV pool is derived, not copied: ``required_kv_cache_bytes`` gives the
+smallest block-aligned pool for ``max_request`` concurrent requests at
+``max_token`` each, so eight streams keep the rest of the upstream pool for the
+host. ``rows = max_num_seqs x (1 + drafts)`` drives the CUDA-graph ladder and
+the long-prefill threshold.
+
+Usage (stdin: one argv, whitespace-separated, as ``bin/spark render`` prints it):
+
+    python3 scripts/site_serve.py < rendered-argv.txt
+
+Parameters come from ``DS41F_*`` environment variables, which the parent
+``deploy.sh`` writes through ``program.py query-managed-env``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import kv_capacity  # noqa: E402
+import recipe  # noqa: E402
+
+
+class ParameterError(ValueError):
+    """A business parameter that cannot be rendered onto the argv."""
+
+
+def _positive(name: str, raw: str) -> int:
+    text = (raw or "").strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ParameterError(f"{name} must be a positive integer, got {raw!r}")
+    return int(text)
+
+
+def _json_object(name: str, raw: str) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except json.JSONDecodeError as error:
+        raise ParameterError(f"{name} is not valid JSON: {error}") from error
+    if not isinstance(value, dict):
+        raise ParameterError(f"{name} must be a JSON object")
+    return value
+
+
+# The parent derives these from common.spark_nodes / common.ring and writes them
+# into the managed env. The recipe carries the upstream profile's values (a /24
+# cable network, the upstream socket interface), so the site's values replace
+# them here; the launcher must not depend on the recipe's defaults.
+SITE_ENV_KEYS = (
+    "GLOO_SOCKET_IFNAME",
+    "TP_SOCKET_IFNAME",
+    "NCCL_SOCKET_IFNAME",
+    "NCCL_IB_SUBNET_PREFIX_LEN",
+    "NCCL_IB_GID_INDEX",
+)
+
+
+def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str]:
+    """Replace the ``--env KEY=VALUE`` entries the parent derives for this site."""
+    overrides = {key: environ[key].strip() for key in SITE_ENV_KEYS
+                 if (environ.get(key) or "").strip()}
+    if not overrides:
+        return list(argv)
+    rendered = list(argv)
+    for index, token in enumerate(rendered):
+        if token != "--env" or index + 1 >= len(rendered):
+            continue
+        key, separator, _ = rendered[index + 1].partition("=")
+        if separator and key in overrides:
+            rendered[index + 1] = f"{key}={overrides[key]}"
+    return rendered
+
+
+def _value(argv: list[str], flag: str) -> str | None:
+    if flag not in argv:
+        return None
+    at = argv.index(flag) + 1
+    return argv[at] if at < len(argv) else None
+
+
+def _set(argv: list[str], flag: str, value: str) -> list[str]:
+    args = list(argv)
+    if flag in args:
+        at = args.index(flag) + 1
+        if at >= len(args):
+            raise ParameterError(f"{flag} has no value in the rendered argv")
+        args[at] = value
+    else:
+        args.extend([flag, value])
+    return args
+
+
+def business_params(environ: dict[str, str]) -> dict[str, str]:
+    """The DS41F_* keys the parent writes, validated."""
+    required = (
+        "DS41F_MAX_NUM_SEQS",
+        "DS41F_MAX_MODEL_LEN",
+        "DS41F_MAX_NEW_TOKENS",
+        "DS41F_THINKING_TOKEN_BUDGET",
+        "DS41F_MAX_NUM_BATCHED_TOKENS",
+        "DS41F_NUM_SPECULATIVE_TOKENS",
+        "DS41F_MAX_IMAGES_PER_REQUEST",
+        "DS41F_DEFAULT_ENABLE_THINKING",
+        "DS41F_REASONING_EFFORT",
+    )
+    missing = [key for key in required if not (environ.get(key) or "").strip()]
+    if missing:
+        raise ParameterError("missing managed parameters: " + ", ".join(missing))
+    params = {key: environ[key].strip() for key in required}
+    params["API_KEY"] = (environ.get("API_KEY") or "").strip()
+    params["_site"] = {key: environ.get(key, "") for key in SITE_ENV_KEYS}
+    return params
+
+
+def render(
+    argv: list[str],
+    params: dict[str, str],
+    model_config: dict,
+    *,
+    upstream_kv_bytes: int | None = None,
+) -> list[str]:
+    """The served argv with the site's business limits applied."""
+    streams = _positive("DS41F_MAX_NUM_SEQS", params["DS41F_MAX_NUM_SEQS"])
+    length = _positive("DS41F_MAX_MODEL_LEN", params["DS41F_MAX_MODEL_LEN"])
+    max_new = _positive("DS41F_MAX_NEW_TOKENS", params["DS41F_MAX_NEW_TOKENS"])
+    budget = _positive("DS41F_THINKING_TOKEN_BUDGET", params["DS41F_THINKING_TOKEN_BUDGET"])
+    batched = _positive("DS41F_MAX_NUM_BATCHED_TOKENS", params["DS41F_MAX_NUM_BATCHED_TOKENS"])
+    drafts = _positive("DS41F_NUM_SPECULATIVE_TOKENS", params["DS41F_NUM_SPECULATIVE_TOKENS"])
+    images = _positive("DS41F_MAX_IMAGES_PER_REQUEST", params["DS41F_MAX_IMAGES_PER_REQUEST"])
+    if images > 999:
+        raise ParameterError(f"DS41F_MAX_IMAGES_PER_REQUEST must be <= 999, got {images}")
+    thinking = params["DS41F_DEFAULT_ENABLE_THINKING"].lower()
+    if thinking not in {"true", "false"}:
+        raise ParameterError(
+            f"DS41F_DEFAULT_ENABLE_THINKING must be true/false, got {thinking!r}")
+    effort_raw = params["DS41F_REASONING_EFFORT"]
+    if effort_raw.isdigit() and 1 <= int(effort_raw) <= 100:
+        effort: int | str = int(effort_raw)
+    elif effort_raw in {"low", "medium", "high", "xhigh", "max"}:
+        effort = effort_raw
+    else:
+        raise ParameterError(
+            "DS41F_REASONING_EFFORT must be 1..100 or low/medium/high/xhigh/max, "
+            f"got {effort_raw!r}")
+    if max_new > length:
+        raise ParameterError(f"max_new_tokens {max_new} exceeds max_model_len {length}")
+    if budget >= max_new:
+        raise ParameterError(
+            f"thinking_token_budget {budget} must be below max_new_tokens {max_new}")
+
+    rows = streams * (1 + drafts)
+    threshold = batched - rows
+    if threshold < 1:
+        raise ParameterError(
+            f"max_num_batched_tokens {batched} must exceed rows {rows}")
+
+    block_size = _positive("--block-size", _value(argv, "--block-size") or "256")
+    geometry = kv_capacity.geometry(
+        model_config.get("text_config", model_config), block_size, drafts)
+    if upstream_kv_bytes is None:
+        upstream_kv_bytes = int(_value(argv, "--kv-cache-memory-bytes") or 0)
+    if upstream_kv_bytes <= 0:
+        raise ParameterError("--kv-cache-memory-bytes is missing from the rendered argv")
+    sizing = {
+        "max_model_len": length,
+        "max_num_batched_tokens": batched,
+        "max_num_seqs": streams,
+        "kv_cache_memory_bytes": upstream_kv_bytes,
+    }
+    kv_bytes = kv_capacity.required_kv_cache_bytes(geometry, sizing, drafts, upstream_kv_bytes)
+
+    generation = _json_object(
+        "--override-generation-config", _value(argv, "--override-generation-config") or "{}")
+    generation["max_new_tokens"] = max_new
+    generation["thinking_token_budget"] = budget
+
+    speculative = _json_object(
+        "--speculative-config", _value(argv, "--speculative-config") or "{}")
+    speculative["num_speculative_tokens"] = drafts
+
+    compilation = _json_object(
+        "--compilation-config", _value(argv, "--compilation-config") or "{}")
+    compilation["cudagraph_capture_sizes"] = recipe.capture_sizes(rows)
+
+    template = _json_object(
+        "--default-chat-template-kwargs",
+        _value(argv, "--default-chat-template-kwargs") or "{}")
+    template["enable_thinking"] = thinking == "true"
+    template["reasoning_effort"] = effort
+
+    rendered = apply_site_environment(list(argv), params.get("_site", {}))
+    rendered = _set(rendered, "--max-model-len", str(length))
+    rendered = _set(rendered, "--max-num-seqs", str(streams))
+    rendered = _set(rendered, "--max-num-batched-tokens", str(batched))
+    rendered = _set(rendered, "--kv-cache-memory-bytes", str(kv_bytes))
+    rendered = _set(rendered, "--max-cudagraph-capture-size", str(rows))
+    rendered = _set(rendered, "--long-prefill-token-threshold", str(threshold))
+    rendered = _set(rendered, "--limit-mm-per-prompt",
+                     json.dumps({"image": images}, separators=(",", ":")))
+    rendered = _set(rendered, "--override-generation-config",
+                     json.dumps(generation, separators=(",", ":"), sort_keys=True))
+    rendered = _set(rendered, "--speculative-config",
+                     json.dumps(speculative, separators=(",", ":"), sort_keys=True))
+    rendered = _set(rendered, "--compilation-config",
+                     json.dumps(compilation, separators=(",", ":"), sort_keys=True))
+    rendered = _set(rendered, "--default-chat-template-kwargs",
+                     json.dumps(template, separators=(",", ":"), sort_keys=True))
+    if params.get("API_KEY"):
+        if "--api-key" in rendered:
+            rendered = _set(rendered, "--api-key", params["API_KEY"])
+        else:
+            rendered.extend(["--api-key", params["API_KEY"]])
+    return rendered
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    raw = sys.stdin.read().strip()
+    if not raw:
+        raise SystemExit("site_serve: empty rendered argv on stdin")
+    serve_argv = shlex.split(raw)
+    model_path = ROOT / "state/config.json"
+    if not model_path.is_file():
+        raise SystemExit(f"site_serve: missing model geometry {model_path.relative_to(ROOT)}")
+    model_config = json.loads(model_path.read_text(encoding="utf-8"))
+    try:
+        rendered = render(serve_argv, business_params(dict(os.environ)), model_config)
+    except ParameterError as error:
+        raise SystemExit(f"site_serve: {error}") from error
+    print(shlex.join(rendered))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

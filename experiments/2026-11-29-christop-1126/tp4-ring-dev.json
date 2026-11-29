@@ -1,0 +1,11 @@
+{
+  "notes": "tp4-ring.json + dev-mode collective RPC for the release suite's engine grid.",
+  "extends": {
+    "config": "experiments/2026-11-29-christop-1126/tp4-ring.json"
+  },
+  "set": {
+    "environment": {
+      "VLLM_SERVER_DEV_MODE": "1"
+    }
+  }
+}

@@ -523,7 +523,7 @@ def serve_arg(cluster: dict, flag: str) -> str | None:
 
 
 def bench_identity(cluster: dict, nodes: dict, config_name: str, config_path: Path) -> dict:
-    name = cluster["container"]["name"]
+    name = container_name(cluster)
     images = {}
     inspection_problems = []
     identity = {
@@ -555,6 +555,7 @@ def bench_identity(cluster: dict, nodes: dict, config_name: str, config_path: Pa
             "boot_lines": [],
         }
         head = next((node for node in nodes["nodes"] if node.get("head")), nodes["nodes"][0])
+        name = container_name(cluster, head)
         logs = run_ssh(
             nodes,
             head,
@@ -566,7 +567,10 @@ def bench_identity(cluster: dict, nodes: dict, config_name: str, config_path: Pa
             glp_identity["boot_lines"] = [line.strip() for line in logs.stdout.splitlines() if line.strip()]
         identity["glp"] = glp_identity
     for node in nodes["nodes"]:
-        container = run_ssh(nodes, node, "docker", "inspect", "--format", "{{.Image}} {{.State.StartedAt}}", name)
+        container = run_ssh(
+            nodes, node, "docker", "inspect", "--format", "{{.Image}} {{.State.StartedAt}}",
+            container_name(cluster, node),
+        )
         checkout = run_ssh(nodes, node, "git", "-C", repository_path(cluster), "rev-parse", "HEAD")
         image_id, _, started_at = (container.stdout.strip() if container.returncode == 0 else "").partition(" ")
         identity["nodes"][node["name"]] = {

@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.christop.example
 *.local.json
 config/nodes.json
 config/site.json

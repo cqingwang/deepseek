@@ -227,6 +227,15 @@ def expected_environment(cluster: dict, node: dict) -> dict[str, str]:
     return topology.node_environment(cluster, node)
 
 
+def container_name(cluster: dict, node: dict | None = None) -> str:
+    """The container on ``node``: ``container.name_pattern`` formatted with its rank when
+    the profile names one, else the single ``container.name``."""
+    pattern = cluster["container"].get("name_pattern")
+    if pattern and node is not None:
+        return pattern.format(rank=node["rank"])
+    return cluster["container"]["name"]
+
+
 def expected_command(cluster: dict, node: dict) -> list[str]:
     command = list(cluster["serve_args"])
     command.extend(
@@ -346,7 +355,7 @@ def cpuset_problems(node_name: str, configured: str | None, live: str, capacitie
 
 def rendered_docker_command(cluster: dict, node: dict) -> list[str]:
     container = cluster["container"]
-    command = ["docker", "run", "-d", "--name", container["name"]]
+    command = ["docker", "run", "-d", "--name", container_name(cluster, node)]
     command.extend(container["docker_run_args"])
     for key, value in sorted(expected_environment(cluster, node).items()):
         command.extend(["--env", f"{key}={value}"])

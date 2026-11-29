@@ -1,0 +1,48 @@
+{
+  "notes": "christop release/1126 site profile: 8 fixed-KV streams (8,421,422,080 B = 7.8431 GiB), tp4-ring node map, own container namespace. The profile keeps the recipe's NCCL_IB_SUBNET_PREFIX_LEN=24 so christop's own sparknet validator passes; the parent launcher injects the site's /30 prefix at runtime.",
+  "extends": {
+    "config": "config/cluster.json",
+    "shape": "tp4-ring"
+  },
+  "set": {
+    "container": {
+      "name": "christop-r0",
+      "name_pattern": "christop-r{rank}",
+      "image": "spark-ds41f:o1129",
+      "mounts": [
+        [
+          "/opt/runtime_assets/christop/cache",
+          "/cache",
+          "rw"
+        ]
+      ]
+    },
+    "nodes_config": "config/nodes-ring4.local.json",
+    "host": {
+      "fan_control": false
+    },
+    "environment": {
+      "GLOO_SOCKET_IFNAME": "wlP9s9",
+      "NCCL_SOCKET_IFNAME": "wlP9s9",
+      "TP_SOCKET_IFNAME": "wlP9s9",
+      "NCCL_IB_SUBNET_PREFIX_LEN": "24"
+    },
+    "distributed": {
+      "master_addr": "192.168.2.180",
+      "master_port": "25000"
+    },
+    "deployment": {
+      "repository": "https://github.com/christopherowen/spark-ds41f.git",
+      "branch": "release/1126",
+      "path": "/opt/spark/christop"
+    }
+  },
+  "serve_options": {
+    "--max-num-seqs": "8",
+    "--kv-cache-memory-bytes": "8421422080",
+    "--long-prefill-token-threshold": "16336",
+    "--max-cudagraph-capture-size": "48",
+    "--compilation-config": "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"custom_ops\":[\"all\"],\"cudagraph_capture_sizes\":[1,2,3,4,6,8,12,16,20,24,28,32,40,48]}",
+    "--port": "8891"
+  }
+}

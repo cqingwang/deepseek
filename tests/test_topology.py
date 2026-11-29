@@ -34,6 +34,22 @@ class TopologyTest(unittest.TestCase):
         self.four = spark.read_json("config/examples/nodes-ring4.json")
         self.ring = topology.candidate(self.base, self.four, "config/examples/nodes-ring4.json")
 
+    def test_site_point_to_point_subnets_are_accepted(self):
+        """The site's ring is four /30 point-to-point links; sparknet's validator
+        otherwise demands /24 cable networks and refuses the map."""
+        site = spark.read_cluster("config/cluster.json", "tp4-ring")
+        nodes = spark.read_json("config/nodes-ring4.local.json")
+        site["distributed"]["master_addr"] = next(
+            node["management_ip"] for node in nodes["nodes"] if node.get("head"))
+        self.assertTrue(any(str(subnet).endswith("/30")
+                            for node in nodes["nodes"]
+                            for subnet in node["roce_subnets"].values()))
+        self.assertEqual(topology.problems(site, nodes), [])
+        example = copy.deepcopy(site)
+        example["distributed"]["master_addr"] = next(
+            node["management_ip"] for node in self.four["nodes"] if node.get("head"))
+        self.assertEqual(topology.problems(example, self.four), [])
+
     def test_promoted_environment_and_commands_are_unchanged(self):
         self.assertEqual(topology.problems(self.base, self.three), [])
         for node in self.three["nodes"]:

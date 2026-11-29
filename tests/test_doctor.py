@@ -20,6 +20,18 @@ FIXTURE = "tests/fixtures/cluster.json"
 import spark_ds41f as spark
 
 
+class ContainerNamePatternTest(unittest.TestCase):
+    """A multi-target site names each rank's container with ``container.name_pattern``."""
+
+    def test_name_pattern_is_a_container_setting(self):
+        self.assertIn("name_pattern", spark.CONTAINER_KEYS)
+
+    def test_container_name_formats_the_rank(self):
+        cluster = {"container": {"name": "christop-r0", "name_pattern": "christop-r{rank}"}}
+        self.assertEqual(spark.container_name(cluster, {"rank": 2}), "christop-r2")
+        self.assertEqual(spark.container_name({"container": {"name": "solo"}}, {"rank": 0}), "solo")
+
+
 class DesktopTest(unittest.TestCase):
     def test_headless_node_passes(self) -> None:
         self.assertEqual(spark.desktop_problems("dgx1", "multi-user.target\ninactive\n"), [])

@@ -502,6 +502,39 @@ def is_overlay(cluster: dict) -> bool:
     return "extends" in cluster
 
 
+def _recompute_derived_serve_args(cluster: dict) -> None:
+    """Re-derive the arguments a profile changed through ``serve_options``.
+
+    ``serve_options`` edits values in place, so the CUDA-graph ladder and the
+    long-prefill threshold still describe the base shape's stream count. A
+    profile that changes ``--max-num-seqs`` therefore states the ladder and the
+    threshold itself; this keeps the capture ladder's last step equal to
+    ``--max-cudagraph-capture-size`` and the threshold equal to
+    ``max_num_batched_tokens - max_num_seqs x (1 + drafts)``.
+    """
+    args = list(cluster["serve_args"])
+    if "--max-num-seqs" not in args or "--max-cudagraph-capture-size" not in args:
+        return
+    streams = int(args[args.index("--max-num-seqs") + 1])
+    drafts = int(cluster.get("drafts", 0))
+    if "--speculative-config" in args:
+        drafts = int(json.loads(args[args.index("--speculative-config") + 1]).get(
+            "num_speculative_tokens", drafts))
+    rows = streams * (1 + drafts)
+    if int(args[args.index("--max-cudagraph-capture-size") + 1]) != rows:
+        args[args.index("--max-cudagraph-capture-size") + 1] = str(rows)
+    if "--compilation-config" in args:
+        at = args.index("--compilation-config") + 1
+        compilation = json.loads(args[at])
+        if compilation.get("cudagraph_capture_sizes") != capture_sizes(rows):
+            compilation["cudagraph_capture_sizes"] = capture_sizes(rows)
+            args[at] = json.dumps(compilation, separators=(",", ":"))
+    if "--long-prefill-token-threshold" in args and "--max-num-batched-tokens" in args:
+        budget = int(args[args.index("--max-num-batched-tokens") + 1])
+        args[args.index("--long-prefill-token-threshold") + 1] = str(budget - rows)
+    cluster["serve_args"] = args
+
+
 def overlay(arm: dict, base: dict) -> dict:
     """An experiment arm: ``base`` (the recipe at a shape, or another arm, already
     resolved) with ``set`` merged in, the values of the ``serve_options`` it changes, and
@@ -527,6 +560,8 @@ def overlay(arm: dict, base: dict) -> dict:
         if not isinstance(value, str):
             raise SystemExit(f"the arm sets {flag} to {value!r}: serve_args values are strings")
         args[args.index(flag) + 1] = value
+    if arm.get("serve_options"):
+        _recompute_derived_serve_args(cluster)
     for flag, value in arm.get("add_serve_options", {}).items():
         args = cluster["serve_args"]
         if not isinstance(flag, str) or not flag.startswith("--"):
