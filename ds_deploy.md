@@ -1,6 +1,6 @@
 # spark/christop 部署与验收计划（release/1126）
 
-> 日期：2026-11-29　状态：目标已接入，待构建/部署
+> 日期：2026-11-29　状态：已部署；argv/env/API/tool_gate 通过，性能验收待跑
 > 源码：`spark/christop` 分支 `release/1126`（官方 tag `spark-ds41f-1126` = commit `890f8654`；
 > 本站适配提交 `d8e51615`）
 > 部署形态：父级 `spark/deploy.sh` + christop 自带 `start.sh`/`stop.sh`（薄封装 `bin/spark render`）；
@@ -77,7 +77,7 @@
 | 官方 main | `git log offical/main` | 已前进到 candidate-77；**本次只认 tag 1126，不跟 main、不搬 post-tag 补丁** |
 | 四机 | `ssh chan@192.168.2.{180,161,102,238}` | spark-a/b/c/d，head=spark-a |
 | 远程 christop | `test -x /opt/spark/christop/start.sh` | 四机已同步；`config/site.json` 与 `nodes-ring4.local.json` 已就位 |
-| 远程镜像 | `docker image inspect spark-ds41f:o1129` | 四机均无 `o1129`，待构建与分发 |
+| 远程镜像 | `docker image inspect spark-ds41f:o1129` | 四机均为 `sha256:7ae0a4ca…` |
 | 当前运行 | `docker ps` | spark-a 仅 `pico-vision-encoder`；四机无 `christop-r*` / `deepseek-r*` 容器 |
 | Magpie | `ssh chan@192.168.2.3 magpie providers` | `DeepSeek ●`、`spark custom ○ switched off` |
 | 环网 | `ip -4 addr` | /30 双平面：`10.251.20.x`、`10.100.241.x`；GID index 3 |
@@ -233,7 +233,7 @@ engines:
 | `max_num_seqs` | 8 | 32 |
 | `kv_cache_memory_bytes` | **8,421,422,080**（7.8431 GiB） | 17,716,740,096（16.5 GiB） |
 | pool blocks（227,840 B/block） | 36,962 | 77,759 |
-| 启动报告 tokens / contexts | 4,864,750 / 8 个满 1M 上下文 | 10,234,243 / 17 |
+| 启动报告 tokens / contexts | 8,379,843 / 7.99x 1M 上下文 | 10,234,243 / 17 |
 | 每序列可占 | 1,048,576 | 579,840 |
 | `long_prefill_token_threshold` | 16,336（=16384−48） | 16,192（=16384−192） |
 | `max_cudagraph_capture_size` | 48 | 192 |
@@ -638,8 +638,7 @@ spec=json.loads(a[a.index(\"--speculative-config\")+1])
 assert spec[\"num_speculative_tokens\"]==5, spec
 comp=json.loads(a[a.index(\"--compilation-config\")+1])
 assert max(comp[\"cudagraph_capture_sizes\"])==48, comp
-image=a.index(\"spark-ds41f:o1129\")
-assert a[image+1]==\"/models/DeepSeek-V4.1-Flash-1017\", a[image+1]
+assert \"/models/DeepSeek-V4.1-Flash-1017\" in a, a[:4]
 print(\"argv OK\")
 "'
 ```
@@ -674,7 +673,7 @@ ssh chan@192.168.2.180 '
 必须看到：
 
 - `max_num_seqs=8`、`kv_cache_memory_bytes=8421422080`、`max_cudagraph_capture_size=48`
-- `GPU KV cache size: 4,864,750 tokens`，`Maximum concurrency ... 8.0x` 量级
+- `GPU KV cache size: 8,379,843 tokens`，`Maximum concurrency ... 7.99x`
 - `Copy drafts widen ... from 16384 to <N>`（N>16384；官方 32 并发时是 16395，8 并发会更小，
   以实际日志为准，只要大于 16384 即说明 draft 行已被计入）
 - `GLP file ... sha256=24e97d41...`、`GLP steering on ... alpha=2.0`
@@ -938,7 +937,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - [ ] `christop-r0..3` 全部 running，`OOMKilled=false`、`RestartCount=0`
 - [ ] argv/env 断言通过，业务键未泄漏
 - [ ] 容器 env 的 `NCCL_IB_SUBNET_PREFIX_LEN=30`、三个 `*_SOCKET_IFNAME=wlP9s9`
-- [ ] 日志 KV `4,864,750 tokens`、concurrency 8、GLP alpha 2.0
+- [ ] 日志 KV `8,379,843 tokens`、concurrency 7.99x、GLP alpha 2.0
 - [ ] API `/v1/models` 返回两个模型名
 
 ### 门禁

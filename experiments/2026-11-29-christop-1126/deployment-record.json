@@ -1,5 +1,5 @@
 {
-  "status": "planned",
+  "status": "deployed-smoke-passed",
   "date": "2026-11-29",
   "source": {
     "branch": "release/1126",
@@ -58,6 +58,10 @@
     ],
     "released_to_host_bytes": 9295318016
   },
+  "startup": {
+    "kv_cache_tokens": 8379843,
+    "max_concurrency_1m": 7.99
+  },
   "fixes": [
     "kv_capacity.required_kv_cache_bytes",
     "container.name_pattern",
@@ -66,12 +70,31 @@
     "site_serve business-parameter mapping",
     "parent model path remount",
     "authenticated API readiness probe",
+    "authenticated tool gate",
     "2 MiB defrag sweep",
     "BuildKit proxy build args"
   ],
-  "gates": {},
+  "gates": {
+    "api_models": "PASS",
+    "argv_env": "PASS",
+    "tool_gate": {
+      "status": "PASS",
+      "strict_passed": 80,
+      "scenarios": 80,
+      "derailments": 0
+    },
+    "determinism": "PENDING",
+    "release_tests": "PENDING",
+    "performance": "PENDING"
+  },
   "performance": {},
-  "runtime": {},
+  "runtime": {
+    "containers": "christop-r0..3 running",
+    "oom_killed": false,
+    "restart_count": 0,
+    "startup_kv_cache_tokens": 8379843,
+    "startup_max_concurrency_1m": 7.99
+  },
   "isolation": {
     "source": "/opt/spark/christop",
     "container_prefix": "christop",

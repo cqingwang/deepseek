@@ -30,6 +30,7 @@ vLLM 源码保持 1126 原样（742 patches，tree `f3783b0ec618`），**不携�
 7. `spark_ds41f/build.py`：把宿主 proxy 显式注入 BuildKit，避免构建阶段 PyPI 半包。
 8. `scripts/site_serve.py`：用父级 `MODEL_DIR` / `MODEL_CONTAINER_PATH` 改写模型挂载和 vLLM 模型参数。
 9. `start.sh`：API readiness `curl` 携带父级 `API_KEY`，避免 401 被误判为未就绪。
+10. `scripts/tool_gate.py`：支持 `--api-key`，并自动创建结果目录。
 
 ## 8 并发固定 KV
 

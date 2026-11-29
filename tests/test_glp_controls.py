@@ -147,6 +147,29 @@ class BenchIdentityGlpTest(unittest.TestCase):
 
 
 class ToolGateScoringTest(unittest.TestCase):
+    def test_chat_requests_carry_the_site_bearer_token(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"choices": []}'
+
+        with mock.patch.object(tool_gate.urllib.request, "urlopen", return_value=Response()) as opened:
+            tool_gate.post_chat(
+                "http://127.0.0.1:8891/v1",
+                "deepseek-v4.1-flash",
+                [{"role": "user", "content": "hi"}],
+                temperature=0.0,
+                max_tokens=8,
+                api_key="christop",
+            )
+        request = opened.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer christop")
+
     def test_scenarios_are_well_formed(self):
         scenarios = tool_gate.build_scenarios()
         self.assertGreaterEqual(len(scenarios), 20)

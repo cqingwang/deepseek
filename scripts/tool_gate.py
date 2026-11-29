@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 DSML_LEAK_RE = re.compile(
@@ -506,6 +507,7 @@ def post_chat(
     *,
     temperature: float,
     max_tokens: int,
+    api_key: str = "",
     tools: list[dict[str, Any]] | None = None,
     tool_choice: Any = None,
     timeout: float = 120.0,
@@ -520,10 +522,13 @@ def post_chat(
         body["tools"] = tools
     if tool_choice is not None:
         body["tool_choice"] = tool_choice
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -535,6 +540,7 @@ def run_model_gate(
     temperature: float,
     max_tokens: int,
     timeout: float,
+    api_key: str = "",
 ) -> dict[str, Any]:
     scenarios = build_scenarios()
     results: list[dict[str, Any]] = []
@@ -546,6 +552,7 @@ def run_model_gate(
             sc["messages"],
             temperature=temperature,
             max_tokens=max_tokens,
+            api_key=api_key,
             tools=sc.get("tools"),
             tool_choice=sc.get("tool_choice"),
             timeout=timeout,
@@ -572,6 +579,7 @@ def run_model_gate(
                 follow_msgs,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                api_key=api_key,
                 tools=sc.get("tools"),
                 timeout=timeout,
             )
@@ -610,6 +618,11 @@ def main(argv: list[str] | None = None) -> int:
         help="OpenAI-compatible API base URL (default: http://127.0.0.1:8000/v1)",
     )
     parser.add_argument(
+        "--api-key",
+        default=os.environ.get("TOOL_GATE_API_KEY", ""),
+        help="Bearer token for the OpenAI-compatible API (default: TOOL_GATE_API_KEY)",
+    )
+    parser.add_argument(
         "--models",
         default="deepseek-v4.1-flash,deepseek-v4.1-flash-weightless",
         help="Comma-separated served model names to test (default: stock + weightless)",
@@ -637,7 +650,8 @@ def main(argv: list[str] | None = None) -> int:
     for temp in temps:
         for model in models:
             try:
-                run = run_model_gate(args.base, model, temp, args.max_tokens, args.timeout)
+                run = run_model_gate(
+                    args.base, model, temp, args.max_tokens, args.timeout, args.api_key)
             except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as exc:
                 print(f"ERROR: {model} @ temp={temp}: {exc}", file=sys.stderr)
                 return 2
@@ -658,7 +672,9 @@ def main(argv: list[str] | None = None) -> int:
                 any_failed = True
 
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
+        output = Path(args.out)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with output.open("w", encoding="utf-8") as fh:
             json.dump(report, fh, indent=2)
             fh.write("\n")
 
