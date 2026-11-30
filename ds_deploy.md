@@ -1020,3 +1020,18 @@ post-tag `0872` 补丁、`bge` 手工 target 长说明（保留一句“bge/inkl
 
 保留并强化：stop→start、二进制/参数二分、`docker save|load` 环序分发、代理、红→绿参数消费、
 两轮性能均值、部署记录落盘。
+
+## 19. 部署后清理（已完成）
+
+2026-11-30 清理只删除可重建的构建缓存与明确的临时文件，不触碰生产/回滚镜像或运行容器：
+
+- 删除构建专用 clone `/home/chan/christop-build-a8af1ae5`（约 4.8 GiB）。
+- 删除四节点 Docker Build Cache：spark-a 15.43 GiB，b/c/d 无缓存。
+- 删除 pending 测试镜像 `f06b409ddbd5`（`python:3.12-slim` 测试层；无 tag）。
+- 删除本地与 spark-a 的 christop Git bundle、dry-run/argv/env 临时文件、空计划目录，
+  以及 `/tmp` 中本次构建创建的 proxytest 与 SSH 临时 socket 目录。
+- 构建 receipt 先保存为 `experiments/2026-11-29-christop-1126/build/o1129-build-receipt.json`。
+
+保留 `spark-ds41f:o1129`（运行中）以及 `spark-ds41f:x1129`、`spark-ds41f:x1128`
+（历史/回滚镜像）。保留 `/opt/runtime_assets/christop/cache`：这是运行服务的 JIT 缓存，
+不是 Docker Build Cache，在线删除会增加下一次启动耗时。
