@@ -55,8 +55,8 @@
 
 共用且**只应共用**的：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring`（物理节点、/30、HCA、GID）
 与 `common` 业务键。deepseek 已从当前部署面退役；christop 与当前 pico target 互斥运行
-（同一组 GPU），`deploy.sh stop` 停全部已登记 target，`deploy.sh start --target=christop`
-只起 christop。
+（同一组 GPU），`deploy.sh stop --target=<target>` 只停维护任务指定的 target，
+`deploy.sh stop` 才停全部已登记 target；`deploy.sh start --target=christop` 只起 christop。
 
 **独立性审计结论（2026-11-29）**：
 
