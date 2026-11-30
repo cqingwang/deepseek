@@ -108,6 +108,22 @@ class SiteServeTest(unittest.TestCase):
         self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "17716740096")
         self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "192")
 
+    def test_the_profile_serves_the_site_api_port_the_parent_registers(self):
+        """The parent registers christop on the site's single API port (``config.yaml``
+        ``engines.christop.api_url`` -> 8888) and ``start.sh`` polls that port, so the
+        site profile must not drift back to the recipe's upstream default (8000) or a
+        private port the launcher never checks."""
+        profile = json.loads((ROOT / PROFILE).read_text())
+        self.assertEqual(profile["serve_options"]["--port"], "8888")
+        upstream = rendered(None)["serve_args"]
+        self.assertEqual(value(upstream, "--port"), "8000")
+        cluster = recipe.resolve(json.loads((ROOT / "config/cluster.json").read_text()), "tp4-ring")
+        served = site_serve.render(
+            ["docker", "run", "-d", "--volume", "/old/hub:/hub:ro", "spark-ds41f:o1129",
+             *recipe.overlay(profile, cluster)["serve_args"]],
+            params(), MODEL)
+        self.assertEqual(value(served, "--port"), "8888")
+
     def test_bad_business_values_are_refused(self):
         cases = {
             "DS41F_MAX_NUM_SEQS": "0",
