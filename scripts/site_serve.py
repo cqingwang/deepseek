@@ -126,7 +126,7 @@ def apply_model_mount(
     image: str,
 ) -> list[str]:
     """Use the parent-selected model directory instead of the recipe's hub snapshot."""
-    host_model_dir = host_model_dir.strip()
+    host_model_dir = host_model_dir.rstrip("/")
     container_model_path = container_model_path.strip()
     image = image.strip()
     if not host_model_dir.startswith("/"):
@@ -141,8 +141,11 @@ def apply_model_mount(
     if image_at + 1 >= len(argv):
         raise ParameterError("rendered docker command has no model argument after IMAGE")
 
-    host_model_root = str(Path(host_model_dir).parent)
     container_model_root = str(Path(container_model_path).parent)
+    if container_model_root != "/models":
+        raise ParameterError(
+            "MODEL_CONTAINER_PATH must be /models/<model>, "
+            f"got {container_model_path!r}")
     rendered = list(argv)
     rendered[image_at + 1] = container_model_path
 
@@ -163,7 +166,7 @@ def apply_model_mount(
             index += 2
             continue
         if not replaced:
-            rebuilt.extend([token, f"{host_model_root}:{container_model_root}:ro"])
+            rebuilt.extend([token, f"{host_model_dir}:{container_model_path}:ro"])
             replaced = True
         index += 2
     if not replaced:
@@ -271,6 +274,7 @@ def render(
         _value(argv, "--default-chat-template-kwargs") or "{}")
     template["enable_thinking"] = thinking == "true"
     template["reasoning_effort"] = effort
+
 
     rendered = apply_site_environment(list(argv), params.get("_site", {}))
     rendered = apply_model_mount(

@@ -61,8 +61,25 @@ class SiteServeTest(unittest.TestCase):
         argv = site_serve.render(self.base, params(), MODEL)
         image_at = argv.index("spark-ds41f:o1129")
         self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1017")
-        self.assertIn("/opt/models/deepseek-ai:/models:ro", argv)
+        self.assertIn(
+            "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017:"
+            "/models/DeepSeek-V4.1-Flash-1017:ro",
+            argv,
+        )
         self.assertNotIn("/old/hub:/hub:ro", argv)
+
+    def test_each_checkpoint_gets_its_own_container_path(self):
+        heretic = params(
+            MODEL_DIR="/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017-heretic",
+            MODEL_CONTAINER_PATH="/models/DeepSeek-V4.1-Flash-1017-heretic")
+        argv = site_serve.render(self.base, heretic, MODEL)
+        image_at = argv.index("spark-ds41f:o1129")
+        self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1017-heretic")
+        self.assertIn(
+            "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017-heretic:"
+            "/models/DeepSeek-V4.1-Flash-1017-heretic:ro",
+            argv,
+        )
 
     def test_eight_streams_get_the_computed_pool_and_derived_rows(self):
         argv = site_serve.render(self.base, params(), MODEL)
