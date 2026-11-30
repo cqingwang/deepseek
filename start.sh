@@ -30,6 +30,7 @@ set +a
 [ "$ACTION" = "serve" ] || die "unsupported action: $ACTION (only serve)"
 for key in TARGET_CONTAINER_PREFIX HEAD_MANAGEMENT_IP WORKER_MANAGEMENT_IPS \
            WORKER_RANKS PORT IMAGE IMAGE_ID MODEL_DIR MODEL_CONTAINER_PATH API_KEY \
+           MEM_MIN_REQUIRED_GIB \
            DS41F_CONFIG_FILE \
            DS41F_MAX_NUM_SEQS DS41F_MAX_MODEL_LEN DS41F_MAX_NEW_TOKENS \
            DS41F_THINKING_TOKEN_BUDGET DS41F_MAX_NUM_BATCHED_TOKENS \
@@ -135,6 +136,26 @@ stop_memguard() {
     >/dev/null 2>&1 || true
 }
 
+assert_mem_min_required() {
+  local node="$1" available command index ip
+  command="awk '/^MemAvailable:/ { printf \"%d\", \$2 / 1048576 }' /proc/meminfo"
+  if [ "$node" = "spark-a" ]; then
+    available="$(bash -c "$command")"
+  else
+    available=""
+    for index in 0 1 2; do
+      if [ "$(node_name_for_rank "$((index + 1))")" = "$node" ]; then
+        ip="${WORKER_IP_LIST[$index]}"
+        available="$(ssh "${SSH_OPTS[@]}" "chan@$ip" "$command" </dev/null)"
+        break
+      fi
+    done
+  fi
+  [ -n "$available" ] || die "$node: 无法读取 MemAvailable"
+  [ "$available" -ge "$MEM_MIN_REQUIRED_GIB" ] \
+    || die "$node: MemAvailable ${available} GiB 低于 MEM_MIN_REQUIRED_GIB=${MEM_MIN_REQUIRED_GIB} GiB；请释放资源后重试"
+}
+
 info "profile $PROFILE; image $IMAGE ($IMAGE_ID)"
 if [ "$DRY_RUN" = 1 ]; then
   for rank in 0 1 2 3; do
@@ -149,6 +170,11 @@ fi
 info "stopping stale memguards"
 for rank in 0 1 2 3; do
   stop_memguard "$(node_name_for_rank "$rank")" "$rank"
+done
+
+info "checking required available memory (${MEM_MIN_REQUIRED_GIB} GiB)"
+for rank in 0 1 2 3; do
+  assert_mem_min_required "$(node_name_for_rank "$rank")"
 done
 
 info "pre-arming startup memguards"

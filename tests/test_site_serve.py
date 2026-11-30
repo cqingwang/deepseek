@@ -39,7 +39,7 @@ def params(**overrides):
         "MODEL_DIR": "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "MODEL_CONTAINER_PATH": "/models/DeepSeek-V4.1-Flash-1017",
         "IMAGE": "spark-ds41f:o1129",
-        "API_KEY": "christop",
+        "API_KEY": "deepseek",
         "_site": {},
     }
     values.update(overrides)
@@ -101,7 +101,7 @@ class SiteServeTest(unittest.TestCase):
         template = json.loads(value(argv, "--default-chat-template-kwargs"))
         self.assertIs(template["enable_thinking"], False)
         self.assertEqual(template["reasoning_effort"], 50)
-        self.assertEqual(value(argv, "--api-key"), "christop")
+        self.assertEqual(value(argv, "--api-key"), "deepseek")
 
     def test_thirty_two_streams_keep_the_upstream_pool(self):
         argv = site_serve.render(self.base, params(DS41F_MAX_NUM_SEQS="32"), MODEL)

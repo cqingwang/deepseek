@@ -37,11 +37,11 @@
    不接受只看配置文件下结论。
 6. **证据落盘**：每次有收益的参数变化都写入 `deployment-record.json`，含旧值/新值/原因/证据路径。
 
-### 1.1 与 deepseek target 的隔离契约
+### 1.1 与已退役 deepseek target 的隔离边界
 
 “思想和原则对齐，源码完全基于 christop”：下面每一行都是**独立的**，任何一项共用都会造成互相干扰。
 
-| 维度 | deepseek（x1129） | christop（本次） | 共用会怎样 |
+| 维度 | deepseek（已退役，历史） | christop（当前） | 共用会怎样 |
 | --- | --- | --- | --- |
 | 源码目录 | `/opt/spark/deepseek` | `/opt/spark/christop` | 改一处影响另一处 |
 | 容器名 | `deepseek-r{rank}` | `christop-r{rank}` | `deploy.sh stop` 按前缀清理，会误删 |
@@ -49,13 +49,14 @@
 | 环境文件 | `.env.deepseek` | `.env.christop` | 受管块互相覆盖 |
 | 环境模板 | `.env.deepseek.example` | `.env.christop.example` | 白名单键集漂移 |
 | launcher | `start-tp4.sh`（77 项内嵌 argv） | `start.sh` + `scripts/site_serve.py` | 一份 argv 两处维护 |
-| 端口 | `8888`（与 pico 共享） | `8891` | 端口冲突 |
-| 镜像 | `spark-ds41f:x1129` | `spark-ds41f:o1129` | tag 互相覆盖 |
-| site profile | `experiments/2026-11-29-x1129/tp4-ring.json` | `experiments/2026-11-29-christop-1126/tp4-ring.json` | 业务参数串味 |
+| 端口 | `8888`（历史） | `8888`（与 pico 互斥共享） | 两者不得同时运行 |
+| 镜像 | `spark-ds41f:x1129`（已删除） | `spark-ds41f:o1129` | tag 互相覆盖 |
+| site profile | `experiments/2026-11-29-x1129/tp4-ring.json`（历史） | `experiments/2026-11-29-christop-1126/tp4-ring.json` | 业务参数串味 |
 
 共用且**只应共用**的：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring`（物理节点、/30、HCA、GID）
-与 `common` 业务键。这两个 target 互斥运行（同一组 GPU），`deploy.sh stop` 停全部已登记 target，
-`deploy.sh start --target=christop` 只起 christop。
+与 `common` 业务键。deepseek 已从当前部署面退役；christop 与当前 pico target 互斥运行
+（同一组 GPU），`deploy.sh stop` 停全部已登记 target，`deploy.sh start --target=christop`
+只起 christop。
 
 **独立性审计结论（2026-11-29）**：
 
@@ -96,9 +97,8 @@
 ```
 spark/config.yaml
   common.spark_nodes / common.ring      # 唯一 SSOT：rank、/30、HCA、GID、MTU
-  engines.deepseek   (x1129, 8888)      # 现有，保持不动
-  engines.christop   (1126, 8891)       # 本次新增
-  engines.bge/inkling/pico               # 现有，共享同一 common.ring
+  engines.christop   (1126, 8888)       # 默认生产 target
+  engines.pico       (native, 8888)     # 当前第二 target，共享同一 common.ring
 ```
 
 | 字段 | 取值 | 说明 |
@@ -108,12 +108,13 @@ spark/config.yaml
 | `start` / `stop` | `start.sh serve` / `stop.sh` | 本次新增于 christop 内（§3.2），不依赖 deepseek |
 | 容器前缀 | `christop-r{rank}` | 由 `TARGET_CONTAINER_PREFIX=christop` 派生 |
 | runtime assets | `/opt/runtime_assets/christop` | **独立 JIT 缓存**，不得与 x1129 共用 |
-| 端口 / api_key | `8891` / `christop` | 端口与 bearer token 都与 8888/deepseek 分离 |
+| 端口 / api_key | `8888` / `deepseek` | 与 pico 共用大推理服务入口；由操作者控制两者不同时运行 |
 | 模型 | `/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017` | 容器内 `/models/DeepSeek-V4.1-Flash-1017` |
 | 镜像 | `spark-ds41f:o1129` | 见 §8 |
 
-> `deepseek`（x1129）与 `christop`（1126）共用四块 GPU，**互斥运行**；`deploy.sh stop` 会停全部已登记 target，
-> `start --target=christop` 只起 christop。pico 复用 8888，deploy.sh 已先停 pico。
+> `christop` 与 `pico` 共用四块 GPU，并共用 `8888` / `deepseek`；`deploy.sh stop`
+> 会停全部已登记 target，`start --target=christop` 只起 christop。切换前由
+> 操作者显式停止当前 target，部署入口不自动停止另一个服务。
 
 ### 3.1 父级需要的 target 接入（5 处，最小改动）
 
@@ -121,12 +122,12 @@ spark/config.yaml
 | --- | --- | --- |
 | `spark/deploy.sh` | `configure_env` 的 `case` 增加 `christop)`，校验分支与 deepseek **同形**（nnodes=4/TP=4/rank 0..3/skip_build），但调用 `program.py query-managed-env --target christop`；不复制 deepseek 的任何常量 | `./deploy.sh start --target=christop --dry-run` |
 | `spark/program.py` | `query-managed-env` 分派 `christop`；`_christop_managed_env` 输出 §9.2 的键（`IMAGE`/`IMAGE_ID` 取自 christop engine，`DS41F_*` 取自 common/engines.christop） | 见 §9.2 期望输出 |
-| `spark/doctor.py` | 新增 `validate_christop_target`：**独立函数**，不调用 `validate_deepseek_target`；校验镜像 tag/image_id、业务键范围、ring 合同、端口 8891 | `python3 program.py query-managed-env --target christop` |
+| `spark/doctor.py` | 新增 `validate_christop_target`：**独立函数**，不调用 `validate_deepseek_target`；校验镜像 tag/image_id、业务键范围、ring 合同、端口 8888 | `python3 program.py query-managed-env --target christop` |
 | `spark/sync_to.sh` | `SUBMODULES` 增加 `christop` | `SYNC_SCOPE=engines ./sync_to.sh --list` 含 christop |
 | 站点文件 | 首次同步后，把 `config/site.json` 与 `config/nodes-ring4.local.json` 复制到 `/opt/spark/christop/config/`（`sync_to.sh` 默认排除 `*.local.json`） | 远端 `bin/spark render` 能解析节点图 |
 
-> 简化选项（不推荐）：把 `engines.deepseek.engine_dir` 指向 `christop`。省 5 处改动，但 JIT 缓存与
-> x1129 共用 `/opt/runtime_assets/deepseek/cache`，切镜像后会复用错误 kernel；除非每次 `cache clear`。
+> deepseek target 已退役，当前部署与回退只使用 `engines.christop`；不要复活旧 deepseek
+> target 或共用其已删除的 `/opt/runtime_assets/deepseek/cache`。
 
 ### 3.2 christop 自带启动器（已落地）
 
@@ -215,8 +216,8 @@ engines:
     thinking_token_budget: 32768
     model_container_path: /models/DeepSeek-V4.1-Flash-1017
     nccl_ib_subnet_prefix_len_from_ring: true
-    api_url: http://0.0.0.0:8891/v1/models
-    api_key: christop
+    api_url: http://0.0.0.0:8888/v1/models
+    api_key: deepseek
     models:
       - id: deepseek-ai/DeepSeek-V4.1-Flash-1017
         role: target
@@ -281,7 +282,7 @@ engines:
     "--long-prefill-token-threshold": "16336",
     "--max-cudagraph-capture-size": "48",
     "--compilation-config": "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"custom_ops\":[\"all\"],\"cudagraph_capture_sizes\":[1,2,3,4,6,8,12,16,20,24,28,32,40,48]}",
-    "--port": "8891"
+    "--port": "8888"
   }
 }
 ```
@@ -357,9 +358,9 @@ grep -oE -- '--env (GLOO_SOCKET_IFNAME|NCCL_SOCKET_IFNAME|TP_SOCKET_IFNAME|NCCL_
 
 期望：
 
-- a) `--name christop-r0`、`--port 8891`、`8` / `8421422080` / `16336` / `48`、
+- a) `--name christop-r0`、`--port 8888`、`8` / `8421422080` / `16336` / `48`、
   `--master-addr 192.168.2.180`（不是 `10.0.1.71`）、`--master-port 25000`。
-- b) 四个 rank 各一份；`--api-key christop` ×4；`NCCL_IB_SUBNET_PREFIX_LEN=30`、
+- b) 四个 rank 各一份；`--api-key deepseek` ×4；`NCCL_IB_SUBNET_PREFIX_LEN=30`、
   三个 `*_SOCKET_IFNAME=wlP9s9` 各 ×4。
 - b) 的 argv 里必须有 `"max_new_tokens":65536`、`"thinking_token_budget":32768`、
   `"enable_thinking":false`、`"reasoning_effort":50`。
@@ -440,7 +441,7 @@ ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh stop'
 ```bash
 for h in 192.168.2.180 192.168.2.161 192.168.2.102 192.168.2.238; do
   echo "== $h =="
-  ssh chan@"$h" 'docker ps -a --format "{{.Names}}" | grep -E "^(deepseek|christop|bge|inkling|pico)-r[0-9]+$" || true
+ssh chan@"$h" 'docker ps -a --format "{{.Names}}" | grep -E "^(christop|pico)-r[0-9]+$" || true
     nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader || true
     awk "/MemAvailable/{printf \"MemAvailable %.1f GiB\\n\", \$2/1048576}" /proc/meminfo'
 done
@@ -571,7 +572,7 @@ DS41F_MASTER_PORT=25000
 1. 打开 `http://192.168.2.3:3001`，进入供应商/路由设置。
 2. **启用** `DeepSeek`（官方订阅）供应商。
 3. **关闭** `spark` 供应商。
-4. 确认当前生效供应商是 `DeepSeek`（请求一次，返回不是来自 192.168.2.180:8891）。
+4. 确认当前生效供应商是 `DeepSeek`（请求一次，返回来自 192.168.2.180:8888）。
 5. 再执行 §9.4 的 `deploy.sh stop`。
 
 验收（切完、部署前）：
@@ -583,7 +584,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://192.168.2.3:3001/
 
 - 浏览器里供应商列表：`DeepSeek` = 启用，`spark` = 关闭。
 - 部署完成、`christop` 起来后，按同样顺序反向恢复：启用 `spark`、关闭 `DeepSeek`
-  （若 `spark` 指向的是 8888/deepseek，而不是 8891/christop，则保持 `DeepSeek`，或按实际路由改）。
+  （christop 与 pico 都使用 8888/deepseek；部署时只需确认当前上游是 Spark 而不是其他供应商）。
 
 > 这一步只改 Magpie 的供应商开关，不碰集群；它和 `deploy.sh` 是两条独立链路。
 
@@ -626,8 +627,8 @@ import json,sys
 a=json.load(sys.stdin)
 want={\"--max-num-seqs\":\"8\",\"--max-model-len\":\"1048576\",\"--max-num-batched-tokens\":\"16384\",
       \"--kv-cache-memory-bytes\":\"8421422080\",\"--long-prefill-token-threshold\":\"16336\",
-      \"--max-cudagraph-capture-size\":\"48\",\"--master-port\":\"25000\",\"--port\":\"8891\",
-      \"--api-key\":\"christop\"}
+      \"--max-cudagraph-capture-size\":\"48\",\"--master-port\":\"25000\",\"--port\":\"8888\",
+      \"--api-key\":\"deepseek\"}
 for k,v in want.items():
     i=a.index(k); assert a[i+1]==v,(k,a[i+1],v)
 gen=json.loads(a[a.index(\"--override-generation-config\")+1])
@@ -681,7 +682,7 @@ ssh chan@192.168.2.180 '
 ### 10.5 API
 
 ```bash
-curl -fsS -H 'Authorization: Bearer christop' http://127.0.0.1:8891/v1/models
+curl -fsS -H 'Authorization: Bearer deepseek' http://127.0.0.1:8888/v1/models
 ```
 
 期望 `deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-weightless`。
@@ -716,8 +717,8 @@ ssh chan@192.168.2.180 '
 ```bash
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  python3 scripts/tool_gate.py --base http://127.0.0.1:8891/v1 \
-    --api-key christop --temperatures 0.0,0.3 \
+  python3 scripts/tool_gate.py --base http://127.0.0.1:8888/v1 \
+    --api-key deepseek --temperatures 0.0,0.3 \
     --out results/private/o1129/tool-gate.json'
 ```
 
@@ -729,7 +730,7 @@ ssh chan@192.168.2.180 '
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
   python3 scripts/sonar_determinism.py --tokens 192 --long-lines 700 --wide \
-    http://127.0.0.1:8891'
+    http://127.0.0.1:8888'
 ```
 
 期望 `token_diffs=0`、`logprob_diffs=0`、`identical=true`。
@@ -799,18 +800,18 @@ ssh chan@192.168.2.180 '
 # 1) c1（README 口径）
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  SPARK_DS41F_API_KEY=christop python3 bin/spark \
+  SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
     --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json \
-    bench --suite single-stream --url http://127.0.0.1:8891 \
+    bench --suite single-stream --url http://127.0.0.1:8888 \
     --compare manifests/suites/2026-11-26-spark-ds41f-1126-tp4-single-stream \
     --tolerance 1 --output results/private/o1129/b1-single-stream'
 
 # 2) decode matrix c1/c2/c4（prose/code）
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  SPARK_DS41F_API_KEY=christop python3 bin/spark \
+  SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
     --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json \
-    bench --suites decode --concurrency 1,2,4 --url http://127.0.0.1:8891 \
+    bench --suites decode --concurrency 1,2,4 --url http://127.0.0.1:8888 \
     --compare manifests/benchmarks/2026-11-26-spark-ds41f-1126-tp4.json \
     --tolerance 1 --output results/private/o1129/b1-decode'
 
@@ -824,9 +825,9 @@ ssh chan@192.168.2.180 '
 
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  SPARK_DS41F_API_KEY=christop python3 bin/spark \
+  SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
     --cluster-config experiments/2026-11-29-christop-1126/tp4-ring-dev.json \
-    bench --suite release --url http://127.0.0.1:8891 \
+    bench --suite release --url http://127.0.0.1:8888 \
     --compare manifests/suites/2026-11-26-spark-ds41f-1126-tp4 \
     --tolerance 1 --output results/private/o1129/b1-release'
 ```
@@ -901,7 +902,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - 站点适配：`required_kv_cache_bytes`、`name_pattern`、`/30` 校验、派生参数重算、
   `site_serve` 业务键映射、模型路径重挂载、API 健康检查鉴权、2 MiB defrag、BuildKit 代理注入
 - 隔离：源码 `/opt/spark/christop`、容器 `christop-r{rank}`、assets `/opt/runtime_assets/christop`、
-  env `.env.christop`、端口 `8891`、api_key `christop`
+  env `.env.christop`、端口 `8888`、api_key `deepseek`
 - 门禁：API、tool_gate、determinism、release tests、loop detector、Responses 65536
 - 性能：b1/b2 原始路径、两轮均值、逐点差值、99% 判定
 - 运行态：最低 `MemAvailable`、swap、OOM/restart
@@ -913,7 +914,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 - [ ] 9 项站点适配已补（含 `/30` 校验、派生参数重算、`site_serve` 映射、模型路径重挂载、API 健康检查鉴权、BuildKit 代理注入），红→绿用例通过
 - [ ] vLLM 源码树保持 1126 原样，未混入 `0872` 或任何 deepseek/candidate-77 补丁
 - [ ] `.env.christop.example` 存在且 88 个固定键完整
-- [ ] `start.sh serve --dry-run` 四个 rank 都含 `--api-key christop`、`--port 8891`
+- [ ] `start.sh serve --dry-run` 四个 rank 都含 `--api-key deepseek`、`--port 8888`
 - [ ] `config/site.json`=`tp4-ring`，`nodes-ring4.local.json` head=`192.168.2.180`
 - [ ] site profile `doctor` = `configuration OK`
 - [ ] `render dgx1` 断言 8/48/16336/8421422080 通过
@@ -958,18 +959,17 @@ spark/christop/experiments/2026-11-29-christop-1126/
 ## 15. 回滚
 
 ```bash
-# 回到 x1129
+# 回到 christop 当前生产配方
 ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh stop'
-# 把 config.yaml engines.christop 的 image/image_id 改回上一版，或直接
-ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh start --target=deepseek'
+ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh start --target=christop'
 ```
 
 - 不删除 `spark-ds41f:o1129` 与 `experiments/2026-11-29-christop-1126/`，保留复现证据。
 - JIT 缓存独立在 `/opt/runtime_assets/christop/cache`，回滚不影响 x1129。
 
-## 16. 与 deepseek 的“同思想、不同源码”核对表
+## 16. 与已退役 deepseek 的“同思想、不同源码”对照表
 
-| 检查项 | deepseek 的做法 | christop 的对齐方式 | 是否共用代码 |
+| 检查项 | deepseek（历史）的做法 | christop（当前）的对齐方式 | 是否共用代码 |
 | --- | --- | --- | --- |
 | 固定 argv 来源 | `start-tp4.sh` 内嵌 77 项 | `bin/spark render` 从 `config/cluster.json` + site profile 渲染 | 否 |
 | 业务键 → vLLM flag | `site_common_serve_rows()`（bash+python 内联） | `scripts/site_serve.py`（独立模块，可单测） | 否 |
@@ -983,8 +983,8 @@ ssh chan@192.168.2.180 'cd /opt/spark && ./deploy.sh start --target=deepseek'
 | 停服务 | `stop.sh` + `deploy.sh stop` | 同形，但容器前缀 `christop-` | 否 |
 
 **允许共用的只有上游/父级**：`scripts/memguard-start.sh`、`scripts/recipe.py`、`scripts/kv_capacity.py`、
-`spark/config.yaml` 的 `common.*`。**不允许共用**：任何 `deepseek/` 下的 launcher、env 模板、
-site profile、`experiments/` 记录。
+`spark/config.yaml` 的 `common.*`。已退役 `deepseek/` 不再作为当前部署或回退 target；
+其 launcher、env 模板、site profile 和实验结果只在历史记录中保留。
 
 ## 17. 执行顺序（一页流）
 
@@ -1032,6 +1032,6 @@ post-tag `0872` 补丁、`bge` 手工 target 长说明（保留一句“bge/inkl
   以及 `/tmp` 中本次构建创建的 proxytest 与 SSH 临时 socket 目录。
 - 构建 receipt 先保存为 `experiments/2026-11-29-christop-1126/build/o1129-build-receipt.json`。
 
-保留 `spark-ds41f:o1129`（运行中）以及 `spark-ds41f:x1129`、`spark-ds41f:x1128`
-（历史/回滚镜像）。保留 `/opt/runtime_assets/christop/cache`：这是运行服务的 JIT 缓存，
-不是 Docker Build Cache，在线删除会增加下一次启动耗时。
+保留 `spark-ds41f:o1129`（运行镜像）。旧 `spark-ds41f:x1129`、`spark-ds41f:x1128`
+已按用户要求从四机删除，不再作为回滚镜像。保留 `/opt/runtime_assets/christop/cache`：
+这是运行服务的 JIT 缓存，不是 Docker Build Cache，在线删除会增加下一次启动耗时。

@@ -160,15 +160,15 @@ class ToolGateScoringTest(unittest.TestCase):
 
         with mock.patch.object(tool_gate.urllib.request, "urlopen", return_value=Response()) as opened:
             tool_gate.post_chat(
-                "http://127.0.0.1:8891/v1",
+                "http://127.0.0.1:8888/v1",
                 "deepseek-v4.1-flash",
                 [{"role": "user", "content": "hi"}],
                 temperature=0.0,
                 max_tokens=8,
-                api_key="christop",
+                api_key="deepseek",
             )
         request = opened.call_args.args[0]
-        self.assertEqual(request.get_header("Authorization"), "Bearer christop")
+        self.assertEqual(request.get_header("Authorization"), "Bearer deepseek")
 
     def test_scenarios_are_well_formed(self):
         scenarios = tool_gate.build_scenarios()
