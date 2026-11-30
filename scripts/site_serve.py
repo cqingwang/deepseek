@@ -18,6 +18,7 @@ way the parent launcher does, without reading any other target's source:
   reasoning_effort            -> --default-chat-template-kwargs.reasoning_effort
   max_images_per_request      -> --limit-mm-per-prompt.image
   api_key                     -> --api-key
+  port                        -> --port
   MODEL_DIR / MODEL_CONTAINER_PATH -> the model bind mount and vLLM model path
 
 The KV pool is derived, not copied: ``required_kv_cache_bytes`` gives the
@@ -189,12 +190,16 @@ def business_params(environ: dict[str, str]) -> dict[str, str]:
         "DS41F_MAX_IMAGES_PER_REQUEST",
         "DS41F_DEFAULT_ENABLE_THINKING",
         "DS41F_REASONING_EFFORT",
+        "PORT",
     )
     missing = [key for key in required if not (environ.get(key) or "").strip()]
     if missing:
         raise ParameterError("missing managed parameters: " + ", ".join(missing))
     params = {key: environ[key].strip() for key in required}
     params["API_KEY"] = (environ.get("API_KEY") or "").strip()
+    port = params["PORT"]
+    if not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise ParameterError(f"PORT must be 1..65535, got {port!r}")
     params["_site"] = {key: environ.get(key, "") for key in SITE_ENV_KEYS}
     return params
 
@@ -299,6 +304,10 @@ def render(
                      json.dumps(compilation, separators=(",", ":"), sort_keys=True))
     rendered = _set(rendered, "--default-chat-template-kwargs",
                      json.dumps(template, separators=(",", ":"), sort_keys=True))
+    # The parent registers the site's single API port in ``config.yaml`` and
+    # ``start.sh`` probes it; the recipe's upstream default (8000) must never be
+    # what the container actually binds.
+    rendered = _set(rendered, "--port", params["PORT"])
     if params.get("API_KEY"):
         if "--api-key" in rendered:
             rendered = _set(rendered, "--api-key", params["API_KEY"])

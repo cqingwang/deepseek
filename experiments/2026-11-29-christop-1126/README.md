@@ -46,8 +46,9 @@ vLLM 源码保持 1126 原样（742 patches，tree `f3783b0ec618`），**不携�
 
 ## 产物
 
-- `tp4-ring.json`：生产 profile（dev mode=0）
-- `tp4-ring-dev.json`：验收 profile（dev mode=1）
+- 生产/验收 profile 已迁出本目录，受管源码位于 `config/site-tp4-ring.json`
+  （dev 变体 `config/site-tp4-ring-dev.json`）；本目录只保留历史快照，
+  保留的 `tp4-ring*.json` 仅作复现证据，不再作为启动参数来源。
 - `deployment-record.json`：部署后填写
 - `validation/`、`performance/`：证据目录
 

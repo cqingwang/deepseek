@@ -51,7 +51,7 @@
 | launcher | `start-tp4.sh`（77 项内嵌 argv） | `start.sh` + `scripts/site_serve.py` | 一份 argv 两处维护 |
 | 端口 | `8888`（历史） | `8888`（与 pico 互斥共享） | 两者不得同时运行 |
 | 镜像 | `spark-ds41f:x1129`（已删除） | `spark-ds41f:o1129` | tag 互相覆盖 |
-| site profile | `experiments/2026-11-29-x1129/tp4-ring.json`（历史） | `experiments/2026-11-29-christop-1126/tp4-ring.json` | 业务参数串味 |
+| site profile | `experiments/2026-11-29-x1129/tp4-ring.json`（历史） | `config/site-tp4-ring.json` + `config/nodes-ring4.json`（受管源码） | 业务参数串味；experiments 只存证据 |
 
 共用且**只应共用**的：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring`（物理节点、/30、HCA、GID）
 与 `common` 业务键。deepseek 已从当前部署面退役；christop 与当前 pico target 互斥运行
@@ -204,7 +204,7 @@ engines:
     image_version_label: o1129
     image_id: sha256:<BUILD_IMAGE_ID>      # §8 构建后回填
     allow_unverified_image: true
-    ds41f_config_file: experiments/2026-11-29-christop-1126/tp4-ring.json
+    ds41f_config_file: config/site-tp4-ring.json
     expected_image:
       source: releases/spark-ds41f-1126/upstreams.lock.json
       vllm_tree: f3783b0ec61851ba481f6a3a316d0a76d0e171d8
@@ -244,13 +244,13 @@ engines:
 > 语义：8 并发各占满 1M 上下文时池刚好够用；不再按 32 并发预留，剩余 8.6569 GiB 归还宿主机，
 > 供其他模型/系统调度。`required_kv_cache_bytes` 必须由 launcher 计算，不能手写死值。
 
-### 5.3 site profile（已验证 `doctor` 通过）
+### 5.3 site profile（受管源码，`doctor` 硬校验）
 
-`experiments/2026-11-29-christop-1126/tp4-ring.json`（与实文件一致，`doctor` 通过）：
+`christop/config/site-tp4-ring.json`（运行时契约；`experiments/` 只存历史证据）：
 
 ```json
 {
-  "notes": "christop release/1126 site profile: 8 fixed-KV streams (8,421,422,080 B = 7.8431 GiB), tp4-ring node map, own container namespace. The profile keeps the recipe's NCCL_IB_SUBNET_PREFIX_LEN=24 so christop's own sparknet validator passes; the parent launcher injects the site's /30 prefix at runtime.",
+  "notes": "christop release/1126 site profile: tp4-ring node map, own container namespace. Business limits (streams, context, KV pool, port, api key) are owned by the parent config.yaml and mapped onto argv by scripts/site_serve.py, so this file carries none of them. It keeps the recipe's NCCL_IB_SUBNET_PREFIX_LEN=24 so christop's own sparknet validator passes; the parent launcher injects the site's /30 prefix at runtime.",
   "extends": {
     "config": "config/cluster.json",
     "shape": "tp4-ring"
@@ -261,7 +261,7 @@ engines:
       "name_pattern": "christop-r{rank}",
       "image": "spark-ds41f:o1129"
     },
-    "nodes_config": "config/nodes-ring4.local.json",
+    "nodes_config": "config/nodes-ring4.json",
     "host": {
       "fan_control": false
     },
@@ -275,32 +275,33 @@ engines:
       "master_addr": "192.168.2.180",
       "master_port": "25000"
     }
-  },
-  "serve_options": {
-    "--max-num-seqs": "8",
-    "--kv-cache-memory-bytes": "8421422080",
-    "--long-prefill-token-threshold": "16336",
-    "--max-cudagraph-capture-size": "48",
-    "--compilation-config": "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"custom_ops\":[\"all\"],\"cudagraph_capture_sizes\":[1,2,3,4,6,8,12,16,20,24,28,32,40,48]}",
-    "--port": "8888"
   }
 }
 ```
+
+site profile **不带** `serve_options`：端口/并发/上下文/KV 池/API key 由
+`common` 与 `engines.christop` 经 `program.py` → `.env.christop` → `site_serve.py`
+注入。`doctor.validate_christop_site_profile` 会拒绝：位于 `experiments/`、
+`--port`/`--max-num-seqs`/`--kv-cache-memory-bytes`/`--api-key` 等父级业务参数、
+以及节点图与 `common.ring`/`common.spark_nodes` 不一致的 profile。
+
+节点图 `christop/config/nodes-ring4.json` 是受管源码（不再是被 `.gitignore`
+排除、靠手工 `scp` 的 `*.local.json`）；`doctor` 会逐项核对它与 `common.ring`
+的接口、邻居、/30 与 head 管理地址。
 
 验收专用 dev profile（只多一行，供 release suite 的 engine grid 使用）：
 
 ```json
 {
   "notes": "tp4-ring.json + dev-mode collective RPC for the release suite's engine grid.",
-  "extends": { "config": "experiments/2026-11-29-christop-1126/tp4-ring.json" },
+  "extends": { "config": "config/site-tp4-ring.json" },
   "set": { "environment": { "VLLM_SERVER_DEV_MODE": "1" } }
 }
 ```
 
-> `serve_options` 改的是 argv 值；`scripts/recipe.py` 在 overlay 之后重算派生参数：capture ladder
-> 结尾等于 `max_num_seqs × (1 + drafts)`，`long_prefill_token_threshold = max_num_batched_tokens − rows`。
-> 因此 profile 只需写 `--max-num-seqs` 与 `--kv-cache-memory-bytes`，ladder/threshold 会自动落到 48/16,336；
-> 显式写出这两个值是为了让 `render` 断言更直观。
+> `scripts/site_serve.py` 在 overlay 之后重算业务参数：capture ladder 结尾等于
+> `max_request × (1 + drafts)`，`long_prefill_token_threshold = max_num_batched_tokens − rows`。
+> 这些值全部从父级 `common`/`engines.christop` 派生，profile 不再手写。
 >
 > profile 保留 `NCCL_IB_SUBNET_PREFIX_LEN=24` 是因为 christop 自带校验要求 oneshot-ring4 为 24；
 > 父级 launcher 会用 `common.ring` 派生的站点值（/30）覆盖容器环境，二者不冲突。
@@ -328,7 +329,7 @@ cd /Users/chan/Documents/project/doc/spark/christop
   tests.test_source_locks tests.test_running_images
 /Users/chan/miniforge3/bin/python3.14 scripts/render_docs.py --check
 /Users/chan/miniforge3/bin/python3.14 bin/spark \
-  --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json doctor
+  --cluster-config config/site-tp4-ring.json doctor
 git diff --check
 ```
 
@@ -341,7 +342,7 @@ git diff --check
 
 ```bash
 cd /Users/chan/Documents/project/doc/spark/christop
-PROFILE=experiments/2026-11-29-christop-1126/tp4-ring.json
+PROFILE=config/site-tp4-ring.json
 
 # a) profile 渲染（上游固定面）
 /Users/chan/miniforge3/bin/python3.14 bin/spark --cluster-config "$PROFILE" render spark-a |
@@ -423,9 +424,9 @@ ssh chan@192.168.2.180 '
   ls /opt/spark/christop/start.sh /opt/spark/christop/stop.sh \
      /opt/spark/christop/.env.christop.example \
      /opt/spark/christop/config/site.json \
-     /opt/spark/christop/config/nodes-ring4.local.json \
-     /opt/spark/christop/experiments/2026-11-29-christop-1126/tp4-ring.json
-  sha256sum /opt/spark/christop/experiments/2026-11-29-christop-1126/tp4-ring.json'
+     /opt/spark/christop/config/site-tp4-ring.json \
+     /opt/spark/christop/config/nodes-ring4.json
+  sha256sum /opt/spark/christop/config/site-tp4-ring.json'
 ```
 
 ## 8. 构建与分发
@@ -457,8 +458,8 @@ done
 ```bash
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  python3 bin/spark --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json build prepare
-  python3 bin/spark --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json build check'
+  python3 bin/spark --cluster-config config/site-tp4-ring.json build prepare
+  python3 bin/spark --cluster-config config/site-tp4-ring.json build check'
 ```
 
 `build prepare` 需要 GitHub/HF/PyPI；先在该机导出代理（已核实可达）：
@@ -476,7 +477,7 @@ export NO_PROXY=localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8
 ```bash
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  python3 bin/spark --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json \
+  python3 bin/spark --cluster-config config/site-tp4-ring.json \
     build image --apply --tag spark-ds41f:o1129'
 ```
 
@@ -706,7 +707,7 @@ curl -fsS -H 'Authorization: Bearer deepseek' http://127.0.0.1:8888/v1/models
 ```bash
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
-  python3 bin/spark --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json doctor --live'
+  python3 bin/spark --cluster-config config/site-tp4-ring.json doctor --live'
 ```
 
 > 若因“父级 launcher 单挂载 vs christop 期望双挂载”报 mount 差异，记录为已知差异；
@@ -801,7 +802,7 @@ ssh chan@192.168.2.180 '
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
   SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
-    --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json \
+    --cluster-config config/site-tp4-ring.json \
     bench --suite single-stream --url http://127.0.0.1:8888 \
     --compare manifests/suites/2026-11-26-spark-ds41f-1126-tp4-single-stream \
     --tolerance 1 --output results/private/o1129/b1-single-stream'
@@ -810,23 +811,24 @@ ssh chan@192.168.2.180 '
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
   SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
-    --cluster-config experiments/2026-11-29-christop-1126/tp4-ring.json \
+    --cluster-config config/site-tp4-ring.json \
     bench --suites decode --concurrency 1,2,4 --url http://127.0.0.1:8888 \
     --compare manifests/benchmarks/2026-11-26-spark-ds41f-1126-tp4.json \
     --tolerance 1 --output results/private/o1129/b1-decode'
 
 # ---- 启动 B：dev profile（dev mode = 1），跑 release suite 的 prefill ----
+# dev profile 与 site profile 同目录（受管源码）；把 config.yaml 的
+# engines.christop.ds41f_config_file 临时指向 config/site-tp4-ring-dev.json，
+# 再 stop/start；验收后改回 config/site-tp4-ring.json。
 ssh chan@192.168.2.180 '
   cd /opt/spark
   ./deploy.sh stop
-  # 只改 profile 指向，不改业务参数；start 后 launcher 读取 dev profile
-  DS41F_CONFIG_FILE=experiments/2026-11-29-christop-1126/tp4-ring-dev.json \
-    ./deploy.sh start --target=christop'
+  ./deploy.sh start --target=christop'
 
 ssh chan@192.168.2.180 '
   cd /opt/spark/christop
   SPARK_DS41F_API_KEY=deepseek python3 bin/spark \
-    --cluster-config experiments/2026-11-29-christop-1126/tp4-ring-dev.json \
+    --cluster-config config/site-tp4-ring-dev.json \
     bench --suite release --url http://127.0.0.1:8888 \
     --compare manifests/suites/2026-11-26-spark-ds41f-1126-tp4 \
     --tolerance 1 --output results/private/o1129/b1-release'

@@ -1,0 +1,11 @@
+{
+  "notes": "site-tp4-ring.json + dev-mode collective RPC for the release suite's engine grid.",
+  "extends": {
+    "config": "config/site-tp4-ring.json"
+  },
+  "set": {
+    "environment": {
+      "VLLM_SERVER_DEV_MODE": "1"
+    }
+  }
+}

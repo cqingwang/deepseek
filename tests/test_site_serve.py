@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import recipe  # noqa: E402
 import site_serve  # noqa: E402
 
-PROFILE = "experiments/2026-11-29-christop-1126/tp4-ring.json"
+PROFILE = "config/site-tp4-ring.json"
 MODEL = json.loads((ROOT / "state/config.json").read_text())
 
 
@@ -40,6 +40,7 @@ def params(**overrides):
         "MODEL_CONTAINER_PATH": "/models/DeepSeek-V4.1-Flash-1017",
         "IMAGE": "spark-ds41f:o1129",
         "API_KEY": "deepseek",
+        "PORT": "8888",
         "_site": {},
     }
     values.update(overrides)
@@ -108,21 +109,22 @@ class SiteServeTest(unittest.TestCase):
         self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "17716740096")
         self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "192")
 
-    def test_the_profile_serves_the_site_api_port_the_parent_registers(self):
+    def test_the_parent_port_reaches_the_argv_not_the_recipe_default(self):
         """The parent registers christop on the site's single API port (``config.yaml``
-        ``engines.christop.api_url`` -> 8888) and ``start.sh`` polls that port, so the
-        site profile must not drift back to the recipe's upstream default (8000) or a
-        private port the launcher never checks."""
+        ``engines.christop.api_url`` -> 8888) and ``start.sh`` polls it. The site
+        profile no longer carries a port, so the only source is the parent's ``PORT``."""
         profile = json.loads((ROOT / PROFILE).read_text())
-        self.assertEqual(profile["serve_options"]["--port"], "8888")
-        upstream = rendered(None)["serve_args"]
-        self.assertEqual(value(upstream, "--port"), "8000")
-        cluster = recipe.resolve(json.loads((ROOT / "config/cluster.json").read_text()), "tp4-ring")
-        served = site_serve.render(
-            ["docker", "run", "-d", "--volume", "/old/hub:/hub:ro", "spark-ds41f:o1129",
-             *recipe.overlay(profile, cluster)["serve_args"]],
-            params(), MODEL)
-        self.assertEqual(value(served, "--port"), "8888")
+        self.assertNotIn("--port", profile.get("serve_options") or {})
+        self.assertEqual(value(self.base, "--port"), "8000")
+        self.assertEqual(value(site_serve.render(self.base, params(), MODEL), "--port"), "8888")
+        self.assertEqual(
+            value(site_serve.render(self.base, params(PORT="9000"), MODEL), "--port"), "9000")
+
+    def test_a_missing_or_invalid_port_is_refused(self):
+        with self.assertRaisesRegex(site_serve.ParameterError, "PORT"):
+            site_serve.business_params({**params(), "PORT": ""})
+        with self.assertRaisesRegex(site_serve.ParameterError, "PORT must be 1..65535"):
+            site_serve.business_params({**params(), "PORT": "0"})
 
     def test_bad_business_values_are_refused(self):
         cases = {
