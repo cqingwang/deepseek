@@ -1,5 +1,5 @@
 {
-  "notes": "christop release/1126 site profile: tp4-ring node map, own container namespace. Business limits (streams, context, KV pool, port, api key) are owned by the parent config.yaml and mapped onto argv by scripts/site_serve.py, so this file carries none of them. It keeps the recipe's NCCL_IB_SUBNET_PREFIX_LEN=24 so christop's own sparknet validator passes; the parent launcher injects the site's /30 prefix at runtime.",
+  "notes": "christop release/1126 site profile: tp4-ring node map, own container namespace. Business limits (streams, context, KV pool, port, api key) are owned by the parent config.yaml and mapped onto argv by scripts/site_serve.py, so this file carries none of them. It keeps the recipe's NCCL_IB_SUBNET_PREFIX_LEN=24; the parent launcher derives the site's /24 fabric from config.yaml.",
   "extends": {
     "config": "config/cluster.json",
     "shape": "tp4-ring"
