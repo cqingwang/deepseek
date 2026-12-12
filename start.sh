@@ -76,10 +76,10 @@ read -r -a WORKER_RANK_LIST <<< "$WORKER_RANKS"
 # container's cache paths (/cache/...), which do not exist on the controller.
 render() {
   env -i PATH="$PATH" HOME="$HOME" \
+    SPARK_DEPLOYMENT_PATH="$ROOT" \
     python3 "$ROOT/bin/spark" --cluster-config "$PROFILE" render "$1" |
     env -i PATH="$PATH" HOME="$HOME" \
       API_KEY="${API_KEY:-}" \
-      SPARK_DEPLOYMENT_PATH="$ROOT" \
       DS41F_MAX_NUM_SEQS="$DS41F_MAX_NUM_SEQS" \
       DS41F_MAX_MODEL_LEN="$DS41F_MAX_MODEL_LEN" \
       DS41F_MAX_NEW_TOKENS="$DS41F_MAX_NEW_TOKENS" \
