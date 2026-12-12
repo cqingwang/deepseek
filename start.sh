@@ -79,6 +79,7 @@ render() {
     python3 "$ROOT/bin/spark" --cluster-config "$PROFILE" render "$1" |
     env -i PATH="$PATH" HOME="$HOME" \
       API_KEY="${API_KEY:-}" \
+      SPARK_DEPLOYMENT_PATH="$ROOT" \
       DS41F_MAX_NUM_SEQS="$DS41F_MAX_NUM_SEQS" \
       DS41F_MAX_MODEL_LEN="$DS41F_MAX_MODEL_LEN" \
       DS41F_MAX_NEW_TOKENS="$DS41F_MAX_NEW_TOKENS" \

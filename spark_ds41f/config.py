@@ -465,7 +465,10 @@ def repository_path(cluster: dict) -> str:
     path = cluster["deployment"]["path"]
     if "{checkout}" in path:
         raise SystemExit("deployment.path is the checkout itself: it may name {home}, not {checkout}")
-    return path.format(home=host_home(cluster))
+    path = path.format(home=host_home(cluster))
+    # The rendered checkout is authoritative: the same profile runs from
+    # /opt/spark or a Git-controlled /opt/doc/spark.
+    return os.environ.get("SPARK_DEPLOYMENT_PATH", "").rstrip("/") or path
 
 
 def host_path(cluster: dict, template: str) -> str:
