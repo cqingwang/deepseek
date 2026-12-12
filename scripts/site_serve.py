@@ -71,7 +71,7 @@ def _json_object(name: str, raw: str) -> dict:
     return value
 
 
-# The parent derives these from common.spark_nodes / common.ring and writes them
+# The parent derives these from common.ring (incl. ring.nodes.*.lan_ip) and writes them
 # into the managed env. The recipe carries the upstream profile's values (a /24
 # cable network, the upstream socket interface), so the site's values replace
 # them here; the launcher must not depend on the recipe's defaults.

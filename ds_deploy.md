@@ -28,8 +28,8 @@
 
 1. **源码只认 christop**：launcher、环境模板、stop 脚本、site 适配全部落在 `spark/christop` 内；
    不 `source`、不复制任何 `spark/deepseek` 文件或 candidate 补丁。
-2. **父级仍是编排 SSOT**：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring` 唯一登记节点、
-   接口、HCA、GID、/30 网段；各 target 只拥有自己的容器前缀、runtime assets、端口、镜像和业务参数。
+2. **父级仍是编排 SSOT**：`spark/config.yaml` 的 `common.ring` 唯一登记节点、
+   接口、HCA、GID、网段与管理网 `lan_ip`；各 target 只拥有自己的容器前缀、runtime assets、端口、镜像和业务参数。
 3. **二进制改动 vs 运行参数**：只有源码/依赖/镜像输入变化才重建镜像；业务参数、GLP、launcher 变化只
    stop/start。见 §5.4。
 4. **每次启动前必先 stop**：`deploy.sh stop` → 四机零 target 容器、零 GPU compute → `deploy.sh start`。
@@ -53,7 +53,7 @@
 | 镜像 | `spark-ds41f:x1129`（已删除） | `spark-ds41f:o1129` | tag 互相覆盖 |
 | site profile | `experiments/2026-11-29-x1129/tp4-ring.json`（历史） | `config/site-tp4-ring.json` + `config/nodes-ring4.json`（受管源码） | 业务参数串味；experiments 只存证据 |
 
-共用且**只应共用**的：`spark/config.yaml` 的 `common.spark_nodes` / `common.ring`（物理节点、/30、HCA、GID）
+共用且**只应共用**的：`spark/config.yaml` 的 `common.ring`（物理节点、网段、HCA、GID、管理网 `lan_ip`）
 与 `common` 业务键。deepseek 已从当前部署面退役；christop 与当前 pico target 互斥运行
 （同一组 GPU），`deploy.sh stop --target=<target>` 只停维护任务指定的 target，
 `deploy.sh stop` 才停全部已登记 target；`deploy.sh start --target=christop` 只起 christop。
@@ -96,7 +96,7 @@
 
 ```
 spark/config.yaml
-  common.spark_nodes / common.ring      # 唯一 SSOT：rank、/30、HCA、GID、MTU
+  common.ring                           # 唯一 SSOT：rank、网段、HCA、GID、MTU、lan_ip
   engines.christop   (1126, 8888)       # 默认生产 target
   engines.pico       (native, 8888)     # 当前第二 target，共享同一 common.ring
 ```
@@ -283,7 +283,7 @@ site profile **不带** `serve_options`：端口/并发/上下文/KV 池/API key
 `common` 与 `engines.christop` 经 `program.py` → `.env.christop` → `site_serve.py`
 注入。`doctor.validate_christop_site_profile` 会拒绝：位于 `experiments/`、
 `--port`/`--max-num-seqs`/`--kv-cache-memory-bytes`/`--api-key` 等父级业务参数、
-以及节点图与 `common.ring`/`common.spark_nodes` 不一致的 profile。
+以及节点图与 `common.ring` 不一致的 profile。
 
 节点图 `christop/config/nodes-ring4.json` 是受管源码（不再是被 `.gitignore`
 排除、靠手工 `scp` 的 `*.local.json`）；`doctor` 会逐项核对它与 `common.ring`
