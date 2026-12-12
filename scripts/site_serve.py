@@ -86,9 +86,17 @@ MODEL_MOUNT_TARGETS = ("/models", "/blobs", "/hub")
 
 
 def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str]:
-    """Replace the ``--env KEY=VALUE`` entries the parent derives for this site."""
-    overrides = {key: environ[key].strip() for key in SITE_ENV_KEYS
-                 if (environ.get(key) or "").strip()}
+    """Replace the ``--env KEY=VALUE`` entries the parent derives for this site.
+
+    An explicitly exported empty value is meaningful: the parent uses it to
+    clear the recipe's upstream interface defaults so the runtime can choose
+    the management route from ``lan_ip``. Do not discard empty overrides.
+    """
+    overrides = {
+        key: str(environ[key]).strip()
+        for key in SITE_ENV_KEYS
+        if key in environ
+    }
     if not overrides:
         return list(argv)
     rendered = list(argv)
@@ -200,7 +208,9 @@ def business_params(environ: dict[str, str]) -> dict[str, str]:
     port = params["PORT"]
     if not port.isdigit() or not 1 <= int(port) <= 65535:
         raise ParameterError(f"PORT must be 1..65535, got {port!r}")
-    params["_site"] = {key: environ.get(key, "") for key in SITE_ENV_KEYS}
+    # Preserve presence separately from the value: an explicitly exported empty
+    # SITE_ENV_KEYS entry must override the recipe; an absent key must not.
+    params["_site"] = {key: environ[key] for key in SITE_ENV_KEYS if key in environ}
     return params
 
 

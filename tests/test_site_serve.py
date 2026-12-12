@@ -139,26 +139,26 @@ class SiteServeTest(unittest.TestCase):
                 site_serve.render(self.base, params(**{key: raw}), MODEL)
 
     def test_site_environment_overrides_the_recipe_defaults(self):
-        """The recipe carries the upstream /24 cable network and socket interface;
-        the parent derives this site's values (a /30 ring, wlP9s9) and they must win."""
+        """The recipe carries the upstream socket interface; the parent derives
+        this site's /24 and empty socket selection, and they must win."""
         argv = site_serve.apply_site_environment([
             "docker", "run", "-d", "--env", "GLOO_SOCKET_IFNAME=enP7s7",
             "--env", "TP_SOCKET_IFNAME=enP7s7", "--env", "NCCL_SOCKET_IFNAME=enP7s7",
             "--env", "NCCL_IB_SUBNET_PREFIX_LEN=24", "--env", "NCCL_IB_GID_INDEX=3",
             "--env", "VLLM_HOST_IP=192.168.2.180", "spark-ds41f:o1129",
         ], {
-            "GLOO_SOCKET_IFNAME": "wlP9s9",
-            "TP_SOCKET_IFNAME": "wlP9s9",
-            "NCCL_SOCKET_IFNAME": "wlP9s9",
-            "NCCL_IB_SUBNET_PREFIX_LEN": "30",
+            "GLOO_SOCKET_IFNAME": "",
+            "TP_SOCKET_IFNAME": "",
+            "NCCL_SOCKET_IFNAME": "",
+            "NCCL_IB_SUBNET_PREFIX_LEN": "24",
             "NCCL_IB_GID_INDEX": "3",
         })
         env = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1]
                for i, token in enumerate(argv[:-1]) if token == "--env"}
-        self.assertEqual(env["NCCL_IB_SUBNET_PREFIX_LEN"], "30")
-        self.assertEqual(env["GLOO_SOCKET_IFNAME"], "wlP9s9")
-        self.assertEqual(env["TP_SOCKET_IFNAME"], "wlP9s9")
-        self.assertEqual(env["NCCL_SOCKET_IFNAME"], "wlP9s9")
+        self.assertEqual(env["NCCL_IB_SUBNET_PREFIX_LEN"], "24")
+        self.assertEqual(env["GLOO_SOCKET_IFNAME"], "")
+        self.assertEqual(env["TP_SOCKET_IFNAME"], "")
+        self.assertEqual(env["NCCL_SOCKET_IFNAME"], "")
         self.assertEqual(env["VLLM_HOST_IP"], "192.168.2.180")
 
     def test_missing_managed_key_is_named(self):
