@@ -19,7 +19,7 @@
 | 部署目标 | 父级 engine `christop`，`engine_dir=christop`，远程 `/opt/doc/spark/christop` |
 | 共享环网 | `config.yaml.common.ring` 唯一拓扑源；`spark/ring_mesh` 唯一主机执行层；所有 target 共用一套物理环和主机服务 |
 | 容器 | `christop-r0..3`，独立 runtime assets `/opt/runtime_assets/christop`（独立 JIT 缓存） |
-| 并发 | `max_request=8`，固定 KV **8,421,422,080 B（7.8431 GiB）** |
+| 并发 | `engines.christop.max_request=4`（target 覆盖）；KV 由 4 路重算，下文 8 路数值作为上一版参考 |
 | 内存让渡 | 相对官方 32 并发池 17,716,740,096 B，少申请 **9,295,318,016 B（8.6569 GiB）** 还给系统 |
 | 派生值 | rows `48`；`long_prefill=16,336`；capture ladder `1..48`；pool blocks `36,962` |
 | 镜像 tag | `spark-ds41f:o<MMDD>`，本次 `spark-ds41f:o1129`；tag 已存在则 `o1129-2` |
@@ -315,9 +315,12 @@ engines:
         role: target
 ```
 
-`common` 业务键保持不变：`max_request=8`、`max_token=1048576`、`max_tokens=65536`、
+`common` 业务键保持：`max_token=1048576`、`max_tokens=65536`、
 `max_num_batched_tokens=16384`、`default_thinking=false`、`reasoning_effort=50`、`master_port=25000`。
-**不要**新增 `engines.christop.max_num_seqs`，并发唯一来源是 `common.max_request`。
+**2026-12-13 本站覆盖：**`engines.christop.max_request=4`，christop 优先使用该 target 值并映射为
+`DS41F_MAX_NUM_SEQS=4`；`common` 已不再登记 `max_request`，q4_lite 只使用每 worker 的
+`max_running=2`。**不要**新增 `engines.christop.max_num_seqs`，christop
+并发唯一来源是 target 的 `max_request`。
 
 ### 5.2 8 并发固定 KV（本次核心）
 
@@ -999,7 +1002,7 @@ spark/christop/experiments/2026-11-29-christop-1126/
 
 - 源码：`release/1126` / `890f8654` / 官方 tag `spark-ds41f-1126`
 - 镜像：tag、image ID、四机 ID、labels（vllm/tilelang/tilelang/tile_kernels/sparknet/nccl）
-- 业务参数：`max_request=8`、`max_token=1048576`、`max_tokens=65536`、
+- 业务参数：`engines.christop.max_request=4`、`max_token=1048576`、`max_tokens=65536`、
   `max_num_batched_tokens=16384`、`thinking_token_budget=32768`、`reasoning_effort=50`
 - 派生：KV `8,421,422,080`、rows `48`、long-prefill `16,336`、capture ladder、pool blocks `36,962`
 - 让渡内存：`9,295,318,016 B（8.6569 GiB）`
