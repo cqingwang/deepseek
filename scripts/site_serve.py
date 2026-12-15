@@ -20,6 +20,8 @@ way the parent launcher does, without reading any other target's source:
   api_key                     -> --api-key
   port                        -> --port
   MODEL_DIR / MODEL_CONTAINER_PATH -> the model bind mount and vLLM model path
+  IMAGE                       -> the rendered container image (same repository,
+                                 parent-selected build tag, e.g. self-built o1215)
 
 The KV pool is derived, not copied: ``required_kv_cache_bytes`` gives the
 smallest block-aligned pool for ``max_request`` concurrent requests at
@@ -134,7 +136,14 @@ def apply_model_mount(
     container_model_path: str,
     image: str,
 ) -> list[str]:
-    """Use the parent-selected model directory instead of the recipe's hub snapshot."""
+    """Use the parent-selected model directory and image instead of the recipe's defaults.
+
+    The recipe/profile names the upstream release tag. A site that rebuilds that
+    release without changing its binaries keeps the same repository and selects
+    its own tag in the parent config; only such a same-repository tag may replace
+    the rendered release tag. Foreign repositories and missing image positions
+    remain hard errors.
+    """
     host_model_dir = host_model_dir.rstrip("/")
     container_model_path = container_model_path.strip()
     image = image.strip()
@@ -146,7 +155,16 @@ def apply_model_mount(
     try:
         image_at = argv.index(image)
     except ValueError as error:
-        raise ParameterError(f"IMAGE {image!r} is absent from the rendered docker command") from error
+        repository, separator, tag = image.rpartition(":")
+        candidates = [
+            index for index, token in enumerate(argv)
+            if separator and repository and tag and "/" not in tag
+            and token.startswith(repository + ":")
+        ] if separator and repository and tag and "/" not in tag else []
+        if len(candidates) != 1:
+            raise ParameterError(
+                f"IMAGE {image!r} is absent from the rendered docker command") from error
+        image_at = candidates[0]
     if image_at + 1 >= len(argv):
         raise ParameterError("rendered docker command has no model argument after IMAGE")
 
@@ -156,6 +174,7 @@ def apply_model_mount(
             "MODEL_CONTAINER_PATH must be /models/<model>, "
             f"got {container_model_path!r}")
     rendered = list(argv)
+    rendered[image_at] = image
     rendered[image_at + 1] = container_model_path
 
     rebuilt: list[str] = []

@@ -82,6 +82,18 @@ class SiteServeTest(unittest.TestCase):
             argv,
         )
 
+    def test_parent_selected_self_built_image_replaces_rendered_release_tag(self):
+        argv = site_serve.render(self.base, params(IMAGE="spark-ds41f:o1215"), MODEL)
+        self.assertEqual(argv.count("spark-ds41f:o1215"), 1)
+        self.assertNotIn("spark-ds41f:1214", argv)
+        image_at = argv.index("spark-ds41f:o1215")
+        self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(self.base[5], "spark-ds41f:1214")
+
+    def test_foreign_image_repository_is_still_rejected(self):
+        with self.assertRaises(site_serve.ParameterError):
+            site_serve.render(self.base, params(IMAGE="other/image:1215"), MODEL)
+
     def test_six_streams_get_the_computed_pool_and_derived_rows(self):
         argv = site_serve.render(self.base, params(), MODEL)
         self.assertEqual(value(argv, "--max-num-seqs"), "6")
