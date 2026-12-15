@@ -85,6 +85,15 @@ SITE_ENV_KEYS = (
     "NCCL_IB_GID_INDEX",
 )
 MODEL_MOUNT_TARGETS = ("/models", "/blobs", "/hub")
+# Read-only site hotfixes layered over the official 1214 image. The release
+# image keeps its official source provenance; these versioned pure-Python files
+# are mounted only by this site's launcher until the fix is available upstream.
+SITE_FILE_OVERRIDES = (
+    (
+        ROOT / "site_patches/vllm/tokenizers/deepseek_v41.py",
+        "/opt/spark-ds41f/candidate/vllm/vllm/tokenizers/deepseek_v41.py",
+    ),
+)
 
 
 def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str]:
@@ -219,6 +228,27 @@ def apply_model_mount(
     return rebuilt
 
 
+def apply_site_file_overrides(argv: list[str], image: str) -> list[str]:
+    """Layer versioned site hotfix files read-only over the rendered image.
+
+    The mounts must precede the image positional argument in the docker run
+    command. Missing hotfix sources are a hard error: silently starting the
+    unfixed image would reintroduce a known defect.
+    """
+    rendered = list(argv)
+    for source, target in SITE_FILE_OVERRIDES:
+        if not source.is_file():
+            raise ParameterError(f"site hotfix source is missing: {source}")
+        try:
+            image_at = rendered.index(image)
+        except ValueError as error:
+            raise ParameterError(
+                f"IMAGE {image!r} is absent while adding site hotfix mounts"
+            ) from error
+        rendered[image_at:image_at] = ["--volume", f"{source}:{target}:ro"]
+    return rendered
+
+
 def business_params(environ: dict[str, str]) -> dict[str, str]:
     """The DS41F_* keys the parent writes, validated."""
     required = (
@@ -334,6 +364,7 @@ def render(
         params["MODEL_CONTAINER_PATH"],
         params["IMAGE"],
     )
+    rendered = apply_site_file_overrides(rendered, params["IMAGE"])
     rendered = _set(rendered, "--max-model-len", str(length))
     rendered = _set(rendered, "--max-num-seqs", str(streams))
     rendered = _set(rendered, "--max-num-batched-tokens", str(batched))

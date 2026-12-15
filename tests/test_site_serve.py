@@ -94,6 +94,16 @@ class SiteServeTest(unittest.TestCase):
         with self.assertRaises(site_serve.ParameterError):
             site_serve.render(self.base, params(IMAGE="other/image:1215"), MODEL)
 
+    def test_site_tokenizer_hotfix_overrides_the_official_image_file_read_only(self):
+        argv = site_serve.render(self.base, params(IMAGE="spark-ds41f:o1215"), MODEL)
+        mount = (
+            f"{ROOT}/site_patches/vllm/tokenizers/deepseek_v41.py:"
+            "/opt/spark-ds41f/candidate/vllm/vllm/tokenizers/deepseek_v41.py:ro"
+        )
+        self.assertIn(mount, argv)
+        self.assertEqual(argv[argv.index(mount) - 1], "--volume")
+        self.assertLess(argv.index(mount), argv.index("spark-ds41f:o1215"))
+
     def test_six_streams_get_the_computed_pool_and_derived_rows(self):
         argv = site_serve.render(self.base, params(), MODEL)
         self.assertEqual(value(argv, "--max-num-seqs"), "6")
