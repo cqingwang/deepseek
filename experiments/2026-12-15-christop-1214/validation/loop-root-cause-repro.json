@@ -1,0 +1,104 @@
+{
+  "schema": "christop-loop-root-cause/1",
+  "date": "2026-12-15",
+  "incident": {
+    "observed_utc": "2026-12-15T09:44Z..09:48Z",
+    "route": "DSH spark/focused -> Magpie wire deepseek-v4.1-flash-weightless -> christop tp4-ring",
+    "request_header_fields": "DSH request/header carries provider/model/maxTokens only; no temperature/top_p",
+    "outcome": "36 /responses requests from the session were served by weightless and HTTP-completed; tool-call arguments repeated exactly from transcript turn 9 step 12 onward; loop guard stopped after 9 identical results.",
+    "transcript_repetition_examples": [
+      "assistant steps 12-16: identical arguments sha256 prefix 57004a5b872f (1762 chars compact serialization)",
+      "assistant steps 17 and subsequent: identical arguments sha256 prefix 1a8fca613e98 (1327 chars), 500 output tokens each, 9-turn guard"
+    ]
+  },
+  "upstream_vs_site": {
+    "official_1214_glp": "absent",
+    "official_1214_generation_defaults": {
+      "temperature": 1,
+      "top_p": 1
+    },
+    "site_glp_introduced_in": "92327bd838c91fc8ae8761528bd443ee904484b4",
+    "site_old_weightless_generation_defaults": {
+      "temperature": 0.3,
+      "top_p": 0.95
+    },
+    "site_old_override_generation_config_argv": "max_new_tokens=65536, thinking_token_budget=32768, temperature=1.0, top_p=1.0, repetition_detection absent",
+    "explanation": "Site added GLP weightless block with its own low-temperature defaults. For weightless requests the vLLM weightless plugin merged WEIGHTLESS_STEER_GENERATION_DEFAULTS over stock defaults, making 0.3/0.95 effective. DSH focused alias resolved to weightless and sent no sampling params."
+  },
+  "controlled_replay": {
+    "payload": "actual turn 9 transcript messages through assistant step 12 (first occurrence of repeated tool call), tools=[run_code], top-level repetition_detection explicitly disabled for all probes, max_tokens=2048",
+    "before_fix_prefix12": {
+      "weightless_no_sampling_params_sent": {
+        "trials": 5,
+        "identical_tool_call_args": 5,
+        "args_sha256_12": "b56d24e840b3",
+        "args_len": 1765,
+        "completion_tokens": 664
+      },
+      "weightless_temperature_1_0_top_p_0_95": {
+        "trials": 5,
+        "distinct_args": 5,
+        "sha256_12": [
+          "90ff36ee5273",
+          "e3e65baddb69",
+          "542233c8d820",
+          "7d5c93cc90fc",
+          "e63b3e98fc53"
+        ]
+      },
+      "stock_no_sampling_params_sent": {
+        "trials": 5,
+        "distinct_args": 5,
+        "sha256_12": [
+          "0501d2f34b1e",
+          "d44538eee892",
+          "19db1a1e17d6",
+          "6ca3da9ec803",
+          "cd4f60ac66cc"
+        ]
+      },
+      "stock_forced_temperature_0_3_top_p_0_95": {
+        "trials": 5,
+        "identical_tool_call_args": 5,
+        "args_sha256_12": "b56d24e840b3"
+      }
+    },
+    "after_fix_prefix12": {
+      "runtime_defaults": {
+        "stock": {
+          "temperature": 1,
+          "top_p": 1
+        },
+        "weightless": "inherits stock; no WEIGHTLESS_STEER_GENERATION_DEFAULTS env"
+      },
+      "weightless_no_sampling_params_sent": {
+        "trials": 10,
+        "distinct_args": 10,
+        "sha256_12": [
+          "d0a1d49b00ea",
+          "5b94c33158df",
+          "c7b048f5bd1b",
+          "91f66c8e3037",
+          "4092b18af25a",
+          "cd937cd14b0f",
+          "51d71945a013",
+          "69f56907bb3c",
+          "5b12e72a7af9",
+          "3f4a03a85e4f"
+        ]
+      },
+      "stock_no_sampling_params_sent": {
+        "trials": 5,
+        "distinct_args": 5,
+        "sha256_12": [
+          "d5742bc6641e",
+          "22440677510e",
+          "2e08f0253aa4",
+          "296073e0200c",
+          "a2cdb580719f"
+        ]
+      }
+    }
+  },
+  "conclusion": "Root cause is site config drift: low temperature 0.3 supplied only through weightless defaults, inherited by DSH focused requests. Raising/removing low temp restores diverse next actions. GLP steering and cache contamination are not required to explain it: stock at 0.3 reproduced exact copy loop; both models at stock 1.0/1.0 escaped."
+}

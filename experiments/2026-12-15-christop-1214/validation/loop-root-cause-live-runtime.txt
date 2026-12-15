@@ -1,0 +1,22 @@
+2026-12-15T10:20:16+00:00
+--runtime container--
+status=running started=2026-12-15T10:17:36.374194578Z oom=false rc=0
+christop-r0 Up 2 minutes spark-ds41f:o1215
+--generation defaults override--
+{"max_new_tokens": 65536, "repetition_detection": {"max_pattern_size": 64, "min_count": 3, "min_pattern_size": 5}, "temperature": 1.0, "thinking_token_budget": 32768, "top_p": 1.0}
+--weightless env--
+WEIGHTLESS_STEER_MODEL=deepseek-v4.1-flash-weightless
+WEIGHTLESS_STEER_PATH=/glp/vector.gguf
+WEIGHTLESS_STEER_ALPHA=0.65
+WEIGHTLESS_STEER_GENERATION_DEFAULTS absent -> inherits stock defaults
+--managed env template--
+/opt/doc/spark/christop/.env.christop:0
+/opt/doc/spark/christop/.env.christop.example:0
+WEIGHTLESS_STEER_ALPHA=0.65
+WEIGHTLESS_STEER_MODEL=deepseek-v4.1-flash-weightless
+WEIGHTLESS_STEER_PATH=/glp/vector.gguf
+--api--
+['deepseek-v4.1-flash', 'deepseek-v4.1-flash-weightless']
+--repetition guard metrics--
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="deepseek-v4.1-flash"} 15.0
+vllm:request_success_total{engine="0",finished_reason="repetition",model_name="deepseek-v4.1-flash"} 1.0
