@@ -60,8 +60,14 @@
     "scope": "official non-deselected reserved-token matrix excluding deselected image/tool_reference cases",
     "status": "GREEN"
   },
-  "required_tests_not_yet_completed_in_this_partial_run": [
-    "tests/v1/core/test_repetition_detection.py (chunk17)",
-    "tests/v1/worker/test_gpu_thinking_budget.py (chunk19)"
-  ]
+  "live_hotfixed_christop_r0_targeted": {
+    "tests/v1/core/test_repetition_detection.py": "19 passed",
+    "tests/v1/worker/test_gpu_thinking_budget.py": "13 passed",
+    "packages/spark_ds41/tests/v1/core/test_repetition_detection_seams.py": "4 passed",
+    "tests/test_sampling_params.py": "67 passed",
+    "tests/parser/engine/test_deepseek_v41.py + test_token_id_scanner.py": "64 passed",
+    "tool_gate post-hotfix": "80/80 strict PASS, 0 derailments",
+    "note": "targeted modules run directly inside the live serving container; full chunk008..020 batch was not resumed"
+  },
+  "unexecuted_batch_scope": "chunk008 was interrupted after partial run; chunks009..020 were not executed by the batch runner. Relevant repetition/thinking/parser/sampling modules were instead verified directly inside live christop-r0 as recorded above."
 }
