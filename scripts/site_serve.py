@@ -88,11 +88,14 @@ MODEL_MOUNT_TARGETS = ("/models", "/blobs", "/hub")
 
 
 def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str]:
-    """Replace the ``--env KEY=VALUE`` entries the parent derives for this site.
+    """Apply the ``--env KEY=VALUE`` entries the parent derives for this site.
 
     An explicitly exported empty value is meaningful: the parent uses it to
     clear the recipe's upstream interface defaults so the runtime can choose
     the management route from ``lan_ip``. Do not discard empty overrides.
+    The 1214 recipe also dropped ``NCCL_IB_GID_INDEX`` from its template while
+    the parent still derives GID index 3 from ``common.ring``; an override
+    whose key is no longer in the rendered env must be inserted, not ignored.
     """
     overrides = {
         key: str(environ[key]).strip()
@@ -102,12 +105,26 @@ def apply_site_environment(argv: list[str], environ: dict[str, str]) -> list[str
     if not overrides:
         return list(argv)
     rendered = list(argv)
+    seen: set[str] = set()
+    last_env_end: int | None = None
     for index, token in enumerate(rendered):
         if token != "--env" or index + 1 >= len(rendered):
             continue
-        key, separator, _ = rendered[index + 1].partition("=")
-        if separator and key in overrides:
-            rendered[index + 1] = f"{key}={overrides[key]}"
+        entry = rendered[index + 1]
+        key, separator, _ = entry.partition("=")
+        if separator and key:
+            last_env_end = index + 2
+            if key in overrides:
+                rendered[index + 1] = f"{key}={overrides[key]}"
+                seen.add(key)
+    missing = [key for key in SITE_ENV_KEYS if key in overrides and key not in seen]
+    if missing:
+        if last_env_end is None:
+            raise ParameterError("rendered docker command has no --env entry to extend")
+        additions: list[str] = []
+        for key in missing:
+            additions.extend(["--env", f"{key}={overrides[key]}"])
+        rendered[last_env_end:last_env_end] = additions
     return rendered
 
 

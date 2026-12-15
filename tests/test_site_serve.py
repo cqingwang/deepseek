@@ -207,6 +207,24 @@ class SiteServeTest(unittest.TestCase):
         self.assertEqual(env["NCCL_SOCKET_IFNAME"], "")
         self.assertEqual(env["VLLM_HOST_IP"], "192.168.2.180")
 
+    def test_site_environment_injects_parent_gid_removed_from_the_1214_recipe(self):
+        argv = site_serve.apply_site_environment([
+            "docker", "run", "-d", "--env", "GLOO_SOCKET_IFNAME=enP7s7",
+            "--env", "NCCL_IB_SUBNET_PREFIX_LEN=24",
+            "--volume", "/models:/models:ro", "spark-ds41f:1214",
+            "--max-num-seqs", "32",
+        ], {
+            "GLOO_SOCKET_IFNAME": "",
+            "NCCL_IB_SUBNET_PREFIX_LEN": "24",
+            "NCCL_IB_GID_INDEX": "3",
+        })
+        env = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1]
+               for i, token in enumerate(argv[:-1]) if token == "--env"}
+        self.assertEqual(env["NCCL_IB_GID_INDEX"], "3")
+        self.assertEqual(argv.count("--env"), 3)
+        self.assertLess(argv.index("NCCL_IB_GID_INDEX=3"), argv.index("spark-ds41f:1214"))
+        self.assertEqual(argv[-2:], ["--max-num-seqs", "32"])
+
     def test_missing_managed_key_is_named(self):
         with self.assertRaisesRegex(site_serve.ParameterError, "DS41F_MAX_NUM_SEQS"):
             site_serve.business_params({"API_KEY": "deepseek"})
