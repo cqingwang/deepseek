@@ -1,0 +1,22 @@
+Christop tokenizer hotfix — local source -> sync -> full target restart proof
+Timestamp: 2026-12-15T08:52:55Z (16:52+08), after second-round verification.
+
+Local source of truth (git tracked, working trees clean):
+  parent release/1215 HEAD c4823871 (contains submodule pointer and docs/memory)
+  child  releases/1215 HEAD 03cfde7e0 (hotfix implementation commit 716b8e4cf)
+  spark/christop/site_patches/vllm/tokenizers/deepseek_v41.py sha256 72921c077ce4cd40465698119cbfaeea26ffd824a9e471347c3c68748df80d5b
+  spark/christop/scripts/site_serve.py sha256 5d505a912695c66f54a83371b358dd9519b68ce075ca2c4f8e2e47f90c6008e7
+
+sync_to.sh (PYTHON_BIN=python3.14) from local repo to /opt/doc on all four nodes: sync_rc=0.
+Post-sync remote hashes on spark-a/b/c/d match local for site_patches file, site_serve.py, and spark/doctor.py.
+
+Restart proof (not a hand-patched live container):
+  remote: cd /opt/doc/spark && ./deploy.sh start --target=christop
+  deploy regenerated /opt/doc/spark/christop/.env.christop, stopped old containers, checked ring/contract, launched four fresh containers.
+  new StartedAt: rank0 08:51:53.593845779Z, rank1 08:51:51.989097306Z, rank2 08:51:52.702495356Z, rank3 08:51:53.352507333Z.
+  deploy exit: christop ready on 8888; API /v1/models HTTP 200.
+  all four fresh containers: running, OOMKilled=false, RestartCount=0, exactly one read-only mount
+    /opt/doc/spark/christop/site_patches/vllm/tokenizers/deepseek_v41.py => /opt/spark-ds41f/candidate/vllm/vllm/tokenizers/deepseek_v41.py rw=false
+  docker exec christop-r0 sha256 of imported target file: 72921c077ce4cd40465698119cbfaeea26ffd824a9e471347c3c68748df80d5b.
+
+Conclusion: the hotfix is reproduced by a complete target restart from synced git-tracked local source; it is not dependent on manual edits inside the old container.
