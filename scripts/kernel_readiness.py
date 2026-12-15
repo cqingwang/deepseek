@@ -163,8 +163,13 @@ def memory_policy_unit() -> str:
     return ""
 
 
-def findings(name, data, policy):
-    """Warnings plus separate corrective commands; never execute corrections."""
+def findings(name, data, policy, *, fan_control):
+    """Warnings plus separate corrective commands; never execute corrections.
+
+    ``fan_control`` is the site's host.fan_control. A site that runs without the
+    fan-floor control has no fan module to prepare for the candidate kernel, so
+    its module, DKMS build and signature are not checked.
+    """
     issues = []
     fixes = []
     target = policy["candidate"]
@@ -202,17 +207,21 @@ def findings(name, data, policy):
     if data.get("governors") != ["performance"]:
         issues.append(f"{name}: CPU governors differ from performance: {data.get('governors')!r}")
         fixes.append(f"{name}: after installing matching linux-tools, sudo systemctl restart nv-cpu-governor.service")
-    for module in ("nvidia", "nvidia_uvm", "nvidia_drm", "mlx5_core", "mlx5_ib", "dgx_ec_fan_control"):
+    modules = ["nvidia", "nvidia_uvm", "nvidia_drm", "mlx5_core", "mlx5_ib"]
+    if fan_control:
+        modules.append("dgx_ec_fan_control")
+    for module in modules:
         info = data.get("modules", {}).get(module, {})
         if info.get("vermagic", "").split()[:1] != [target]:
             issues.append(f"{name}: {module} is not prepared for {target}")
         if module.startswith("nvidia") and info.get("version") != policy["driver"]:
             issues.append(f"{name}: candidate {module} driver version differs from {policy['driver']}")
-    if "installed" not in data.get("fan_dkms", ""):
-        issues.append(f"{name}: fan-control DKMS is not installed for {target}")
-        fixes.append(f"{name}: sudo dkms autoinstall -k {target}")
-    if data.get("secure_boot") == "SecureBoot enabled" and (not data.get("fan_signer") or not data.get("fan_key_enrolled")):
-        issues.append(f"{name}: Secure Boot is enabled but the candidate fan signature/enrolled key is unverified")
+    if fan_control:
+        if "installed" not in data.get("fan_dkms", ""):
+            issues.append(f"{name}: fan-control DKMS is not installed for {target}")
+            fixes.append(f"{name}: sudo dkms autoinstall -k {target}")
+        if data.get("secure_boot") == "SecureBoot enabled" and (not data.get("fan_signer") or not data.get("fan_key_enrolled")):
+            issues.append(f"{name}: Secure Boot is enabled but the candidate fan signature/enrolled key is unverified")
     grub = data.get("grub", {})
     if target not in grub.get("entries", {}).values():
         issues.append(f"{name}: candidate is missing from GRUB")
@@ -284,8 +293,12 @@ def profile_problems(name, data, profile, policy):
     issues = []
     release = profile.get("release")
     if (release and data.get("kernel") != release) or data.get("page_size") != profile["page_size"]:
+        # The same page size on another release is a kernel nobody has qualified, not a
+        # known fault: what the cluster needs is every node on the same one.
+        unqualified = ("; that kernel is not qualified here, which is no fault while every node runs it"
+                       if data.get("page_size") == profile["page_size"] else "")
         issues.append(f"{name}: serving profile recommends {release} / {profile['page_size']}-byte pages; "
-                      f"running {data.get('kernel')!r} / {data.get('page_size')!r}")
+                      f"running {data.get('kernel')!r} / {data.get('page_size')!r}{unqualified}")
     if policy.get("rm_build_note") and data.get("rm_build_note") != policy["rm_build_note"]:
         issues.append(f"{name}: serving profile recommends the qualified NVIDIA RM build")
     if policy.get("rm_system_memory_pools") is not None and data.get("rm_system_memory_pools") != str(policy["rm_system_memory_pools"]):

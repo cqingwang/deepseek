@@ -21,6 +21,11 @@ and renders:
    (plus ``docs/.nojekyll``, and ``<site-dir>/index.html`` + ``<site-dir>/data.json``
    + the ``docs/logo.png`` favicon and the ``docs/og.png`` link-preview image when
    ``--site-dir`` is given; ``scripts/render-og`` renders that image from the page).
+3. With ``--site-dir``, one address per shape the page can select:
+   ``<site-dir>/<shape>/index.html`` (``site/shape.html``) carries that shape's link-preview
+   card and sends a browser on to the page with the shape selected; its image is
+   ``<site-dir>/og/<shape>.png``, a copy of ``docs/og.png`` until ``scripts/render-og``
+   renders the shape's own.
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ sb_prompts = sonar.module("prompts")
 sb_stats = sonar.module("stats")
 
 SITE_TEMPLATE = ROOT / "site/index.html"
+SITE_SHAPE_TEMPLATE = ROOT / "site/shape.html"
 SITE_DATA_MARKER = "__MANIFEST_DATA__"
 SITE_VERSION_MARKER = "__SITE_VERSION__"
 SITE_RANGE_MARKER = "__SPARK_RANGE__"
@@ -320,7 +326,7 @@ def load_suite_directory(suite_dir: Path) -> dict[str, Any]:
     topology = m.group(3) if m else ("tp4" if "tp4" in stem else "tp3")
 
     runs: dict[str, Any] = {}
-    for step_id in ("c16", "c8", "c4", "c1", "poisson"):
+    for step_id in ("c32", "c24", "c16", "c8", "c4", "c1", "poisson"):
         parsed = _parse_run_step(suite_dir / f"{step_id}.json")
         if parsed:
             runs[step_id] = parsed
@@ -332,20 +338,36 @@ def load_suite_directory(suite_dir: Path) -> dict[str, Any]:
     sampled: dict[str, Any] = {}
     sampled_dir = suite_dir.parent / f"{stem}-sampled"
     if sampled_dir.is_dir():
-        for step_id in ("c16", "c8", "c1"):
+        for step_id in ("c32", "c16", "c8", "c1"):
             parsed = _parse_run_step(sampled_dir / f"{step_id}.json")
             if parsed:
                 sampled[step_id] = parsed
 
     stalls: dict[str, Any] = {}
-    for stall_id in ("stall-3", "stall-6", "stall-7", "stall-11", "stall-15"):
+    for stall_id in ("stall-3", "stall-6", "stall-7", "stall-11", "stall-15", "stall-23", "stall-31"):
         parsed_stall = _parse_stall_step(suite_dir / f"{stall_id}.json")
         if parsed_stall:
             stalls[stall_id] = parsed_stall
 
+    c32_dir = suite_dir.parent / f"{stem}-c32"
+    if c32_dir.is_dir():
+        for step_id in ("c32", "c24", "poisson-c32"):
+            parsed = _parse_run_step(c32_dir / f"{step_id}.json")
+            if parsed:
+                runs[step_id] = parsed
+        parsed_c32_sampled = _parse_run_step(c32_dir / "c32-sampled.json")
+        if parsed_c32_sampled:
+            sampled["c32"] = parsed_c32_sampled
+        for stall_id in ("stall-23", "stall-31"):
+            parsed_stall = _parse_stall_step(c32_dir / f"{stall_id}.json")
+            if parsed_stall:
+                stalls[stall_id] = parsed_stall
+
     verdicts = _parse_verdicts_text(suite_dir / "release-table.txt")
     if (single_dir / "release-table.txt").is_file():
         verdicts.extend(_parse_verdicts_text(single_dir / "release-table.txt"))
+    if (c32_dir / "release-table.txt").is_file():
+        verdicts.extend(_parse_verdicts_text(c32_dir / "release-table.txt"))
 
     return {
         "id": stem,
@@ -379,6 +401,14 @@ def _benchmark_shape(stem: str, ident: dict[str, Any]) -> str | None:
     nodes = len((ident.get("topology") or {}).get("nodes") or [])
     transport = ident.get("transport") or ""
     cfg = ident.get("cluster_config") or ""
+    # A pipeline-parallel run shares its node count and fabric with a tensor-parallel shape: its profile names it.
+    pp = re.search(r"(pp\d+-tp\d+-(?:ring|switched))(?:-dev)?\.json$", cfg) or re.search(
+        r"-(pp\d+)(tp\d+)(ring|switched)$", stem
+    )
+    if pp:
+        return "-".join(pp.groups())
+    if transport == "oneshot-pp2-ring4":
+        return "pp2-tp2-ring"
     if transport == "local" or nodes == 1 or stem.endswith("-tp1"):
         return "tp1"
     if nodes == 2 or stem.endswith(("-direct2", "-switched2")):
@@ -403,7 +433,7 @@ def load_benchmark_file(path: Path) -> dict[str, Any]:
     data = json.loads(path.read_text())
     stem = path.stem
     m = re.match(
-        r"^(\d{4}-\d{2}-\d{2})-(?:karmic-kraken-)?(.+?)(?:-(tp1|direct2|switched[2-8]?|tp34k|tp3|tp4))?$",
+        r"^(\d{4}-\d{2}-\d{2})-(?:karmic-kraken-)?(.+?)(?:-(tp1|direct2|switched[2-8]?|tp34k|tp3|tp4|pp\d+tp\d+(?:ring|switched)))?$",
         stem,
     )
     date_str = m.group(1) if m else ""
@@ -415,16 +445,22 @@ def load_benchmark_file(path: Path) -> dict[str, Any]:
     decode: dict[str, dict[str, Any]] = {}
     for style in ("prose", "code"):
         by_conc: dict[str, Any] = {}
-        for c in (1, 2, 4, 8, 16):
+        for c in (1, 2, 4, 8, 16, 32):
             row = decode_pts.get(f"{style}-c{c}")
             if not isinstance(row, dict):
                 continue
-            tps_obj = row.get("tps")
+            # Decode is counted from the first token wherever the run recorded that window; the wait
+            # for the first token is its own figure (ttft_s). Runs older than the window keep the
+            # whole-request rate and say so.
+            window_obj = row.get("decode_window_tps")
+            from_first_token = _stat_mean(window_obj) is not None
+            tps_obj = window_obj if from_first_token else row.get("tps")
             tps_mean = _stat_mean(tps_obj)
             if tps_mean is None:
                 continue
             entry: dict[str, Any] = {
                 "concurrency": c,
+                "from_first_token": from_first_token,
                 "tps": round(tps_mean, 2),
                 "ci95_pct": round(float(tps_obj["ci95_pct"]), 2)
                 if isinstance(tps_obj, dict) and tps_obj.get("ci95_pct") is not None
@@ -466,7 +502,7 @@ def load_benchmark_file(path: Path) -> dict[str, Any]:
                 "code": {"tps": round(c1["tps"], 1), "requests": c1.get("n")},
             }
         runs["c1"] = run1
-    for c in (2, 4, 8, 16):
+    for c in (2, 4, 8, 16, 32):
         k = f"c{c}"
         if k not in prose_dec:
             continue
@@ -505,6 +541,8 @@ def load_benchmark_file(path: Path) -> dict[str, Any]:
         "id": stem,
         "path": f"manifests/benchmarks/{path.name}",
         "kind": "bench",
+        "decode_from_first_token": bool(decode)
+        and all(e["from_first_token"] for by_conc in decode.values() for e in by_conc.values()),
         "date": date_str,
         "release": release_name,
         "shape": _benchmark_shape(stem, ident),
@@ -518,7 +556,12 @@ def load_benchmark_file(path: Path) -> dict[str, Any]:
     }
 
 
-def _load_shape_memory(bench_ref: str | None, override_raw: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def _load_shape_memory(
+    bench_ref: str | None,
+    override_raw: dict[str, Any] | None = None,
+    startup_guard_gib: float = 5.0,
+    steady_guard_gib: float = 3.0,
+) -> dict[str, Any] | None:
     if not bench_ref:
         return None
     if isinstance(override_raw, dict) and override_raw:
@@ -559,8 +602,8 @@ def _load_shape_memory(bench_ref: str | None, override_raw: dict[str, Any] | Non
         "worker_max_available_gib": worker_max,
         "cluster_min_available_gib": cluster_min,
         "max_swap_growth_gib": max_swap,
-        "headroom_above_startup_guard_gib": round(cluster_min - 5.0, 2),
-        "headroom_above_steady_guard_gib": round(cluster_min - 3.0, 2),
+        "headroom_above_startup_guard_gib": round(cluster_min - startup_guard_gib, 2),
+        "headroom_above_steady_guard_gib": round(cluster_min - steady_guard_gib, 2),
     }
 
 
@@ -581,7 +624,7 @@ def collect_manifest_data() -> dict[str, Any]:
     suites: list[dict[str, Any]] = []
     suites_by_path: dict[str, dict[str, Any]] = {}
     for suite_dir in sorted((ROOT / "manifests/suites").iterdir()):
-        if not suite_dir.is_dir() or suite_dir.name.endswith(("-sampled", "-single-stream")):
+        if not suite_dir.is_dir() or suite_dir.name.endswith(("-sampled", "-single-stream", "-c32")):
             continue
         parsed = load_suite_directory(suite_dir)
         suites.append(parsed)
@@ -616,6 +659,7 @@ def collect_manifest_data() -> dict[str, Any]:
                 "name": shape_name,
                 "default": shape_name == cluster.get("default_shape"),
                 "nodes": int(entry["nodes"]),
+                "pipeline_parallel_size": int(entry.get("pipeline_parallel_size") or 1),
                 "transport": entry["fabric"]["transport"],
                 "kernel_release": resolved["host"]["kernel"]["release"],
                 "page_size_bytes": int(resolved["host"]["kernel"]["page_size"]),
@@ -631,9 +675,13 @@ def collect_manifest_data() -> dict[str, Any]:
                 "kv_cache_gib": _format_gib(int(entry["sizing"]["kv_cache_memory_bytes"])),
                 "prefix_cache_retention_interval": int(entry["sizing"]["prefix_cache_retention_interval"]),
                 "kv_capacity": kv,
+                "startup_memguard_gib": float(resolved["host"]["startup_memguard_gib"]),
+                "steady_memguard_gib": float(resolved["host"]["memguard_gib"]),
                 "memory": _load_shape_memory(
                     bench_ref,
                     (promoted_manifest.get("capacity", {}).get(shape_name) or {}).get("memory"),
+                    startup_guard_gib=float(resolved["host"]["startup_memguard_gib"]),
+                    steady_guard_gib=float(resolved["host"]["memguard_gib"]),
                 ),
                 "benchmark_reference": bench_ref,
                 "qualified_release": qualified_release,
@@ -652,7 +700,16 @@ def collect_manifest_data() -> dict[str, Any]:
                 "name": key,
                 "kind": item.get("kind"),
                 "upstream": item.get("upstream"),
-                "version": item.get("version") or item.get("release_tag") or item.get("tag"),
+                "version": (
+                    item.get("version")
+                    or item.get("release_tag")
+                    or item.get("tag")
+                    or (
+                        item.get("tracking_ref", "").rsplit("/", 1)[-1].lstrip("v").split("-", 1)[0]
+                        if key == "nccl" and item.get("tracking_ref")
+                        else None
+                    )
+                ),
                 "revision": item.get("revision") or item.get("source_revision"),
                 "patch_series": series,
                 "patch_count": patch_count,
@@ -704,7 +761,11 @@ def collect_manifest_data() -> dict[str, Any]:
         "model_revision": src_id.get("model_revision", "")[:8],
         "served_models": [
             "deepseek-v4.1-flash",
-            cluster.get("glp", {}).get("served_model_name", "deepseek-v4.1-flash-weightless"),
+            *(
+                [cluster["glp"]["served_model_name"]]
+                if isinstance(cluster.get("glp"), dict) and cluster["glp"].get("served_model_name")
+                else []
+            ),
         ],
         "glp": cluster.get("glp"),
         "max_request_images": json.loads(
@@ -772,16 +833,21 @@ def render_readme_performance_summary(data: dict[str, Any]) -> str:
     p4 = _prefill_map(tp4_ref)
     p3 = _prefill_map(tp3_ref)
 
+    c32_4 = tp4_ref["runs"].get("c32", {}).get("output_tps")
+    c24_4 = tp4_ref["runs"].get("c24", {}).get("output_tps")
     c16_4 = tp4_ref["runs"].get("c16", {}).get("output_tps")
     c8_4 = tp4_ref["runs"].get("c8", {}).get("output_tps")
     c1_4 = tp4_ref["runs"].get("c1", {}).get("output_tps")
     pois_4 = tp4_ref["runs"].get("poisson", {}).get("output_tps")
+    pois32_4 = tp4_ref["runs"].get("poisson-c32", {}).get("output_tps")
+    samp32_4 = tp4_ref["sampled"].get("c32", {}).get("output_tps")
     samp16_4 = tp4_ref["sampled"].get("c16", {}).get("output_tps")
     samp8_4 = tp4_ref["sampled"].get("c8", {}).get("output_tps")
     samp1_4 = tp4_ref["sampled"].get("c1", {}).get("output_tps")
     grid_4 = tp4_ref["grid"]["geomean_ms"]
     stall3_ttft = tp4_ref["stalls"].get("stall-3", {}).get("probe_ttft_p50_s")
     stall11_ttft = tp4_ref["stalls"].get("stall-11", {}).get("probe_ttft_p50_s")
+    stall23_ttft = tp4_ref["stalls"].get("stall-23", {}).get("probe_ttft_p50_s")
 
     c8_3 = tp3_ref["runs"].get("c8", {}).get("output_tps")
     c4_3 = tp3_ref["runs"].get("c4", {}).get("output_tps")
@@ -805,19 +871,51 @@ def render_readme_performance_summary(data: dict[str, Any]) -> str:
         f"| Metric | `tp4-ring` ([`{tp4_ref['release']}`]({tp4_ref['path']}/)) | `tp3-triangle` ([`{tp3_ref['release']}`]({tp3_ref['path']}/)) |",
         "| --- | ---: | ---: |",
         f"| Decode step geometric mean ({tp4_ref['grid']['shape_count']} TP4 / {tp3_ref['grid']['shape_count']} TP3 shapes) | {grid_4:.2f} ms | {grid_3:.2f} ms |",
-        f"| Decode, 16 streams (`c16` output tok/s) | {c16_4:.1f} | — |",
-        f"| Decode, 8 streams (`c8` output tok/s) | {c8_4:.1f} | {c8_3:.1f} |",
-        f"| Decode, 4 streams (`c4` output tok/s) | — | {c4_3:.1f} |",
-        f"| One conversation at a time (`single-stream` `c1` output tok/s) | {c1_4:.1f} | {c1_3:.1f} |",
-        f"| Sampled decode (`temp=1.0, top_p=1.0`), c16 / c8 / c1 (tok/s) | {samp16_4:.1f} / {samp8_4:.1f} / {samp1_4:.1f} | {samp16_3:.1f} / {samp8_3:.1f} / {samp1_3:.1f} |",
-        f"| Poisson arrivals (0.7 TP4 / 0.42 TP3 req/s), output (tok/s) | {pois_4:.1f} | {pois_3:.1f} |",
-        f"| Source-text prefill, 32K (tok/s) | {p4[32768]:,.0f} | {p3[32768]:,.0f} |",
-        f"| Prefill, 131K (tok/s) | {p4[131072]:,.0f} | {p3[131072]:,.0f} |",
-        f"| Prefill, 262K (tok/s) | {p4[262144]:,.0f} | {p3[262144]:,.0f} |",
-        f"| Prefill, 524K (TP4) / 500K (TP3) (tok/s) | {p4[524288]:,.0f} | {p3.get(524288, p3.get(500000)):,.0f} |",
-        f"| Prefill, 1M (tok/s) | {p4[1000000]:,.0f} | {f'{p3[1000000]:,.0f}' if 1000000 in p3 else '3,952 (cold 1M)'} |",
-        f"| Short-request TTFT p50 during 131K prefill, 3 / 11 (TP4) or 3 / 6 (TP3) streams | {stall3_ttft:.2f} s / {stall11_ttft:.2f} s | {tp3_stall_cell} |",
     ]
+    if c32_4 is not None:
+        lines.append(f"| Decode, 32 streams (`c32` output tok/s) | {c32_4:.1f} | — |")
+    if c24_4 is not None:
+        lines.append(f"| Decode, 24 streams (`c24` output tok/s) | {c24_4:.1f} | — |")
+    lines.extend(
+        [
+            f"| Decode, 16 streams (`c16` output tok/s) | {c16_4:.1f} | — |",
+            f"| Decode, 8 streams (`c8` output tok/s) | {c8_4:.1f} | {c8_3:.1f} |",
+            f"| Decode, 4 streams (`c4` output tok/s) | — | {c4_3:.1f} |",
+            f"| One conversation at a time (`single-stream` `c1` output tok/s) | {c1_4:.1f} | {c1_3:.1f} |",
+        ]
+    )
+    if samp32_4 is not None:
+        lines.append(
+            f"| Sampled decode (`temp=1.0, top_p=1.0`), c32 / c16 / c8 / c1 (tok/s) | {samp32_4:.1f} / {samp16_4:.1f} / {samp8_4:.1f} / {samp1_4:.1f} | — / {samp16_3:.1f} / {samp8_3:.1f} / {samp1_3:.1f} |"
+        )
+    else:
+        lines.append(
+            f"| Sampled decode (`temp=1.0, top_p=1.0`), c16 / c8 / c1 (tok/s) | {samp16_4:.1f} / {samp8_4:.1f} / {samp1_4:.1f} | {samp16_3:.1f} / {samp8_3:.1f} / {samp1_3:.1f} |"
+        )
+    if pois32_4 is not None:
+        lines.append(
+            f"| Poisson arrivals (0.7 / 1.0 TP4 or 0.42 TP3 req/s), output (tok/s) | {pois_4:.1f} / {pois32_4:.1f} | {pois_3:.1f} |"
+        )
+    else:
+        lines.append(
+            f"| Poisson arrivals (0.7 TP4 / 0.42 TP3 req/s), output (tok/s) | {pois_4:.1f} | {pois_3:.1f} |"
+        )
+    tp4_stall_label = "3 / 11 / 23 (TP4)" if stall23_ttft is not None else "3 / 11 (TP4)"
+    tp4_stall_cell = (
+        f"{stall3_ttft:.2f} s / {stall11_ttft:.2f} s / {stall23_ttft:.2f} s"
+        if stall23_ttft is not None
+        else f"{stall3_ttft:.2f} s / {stall11_ttft:.2f} s"
+    )
+    lines.extend(
+        [
+            f"| Source-text prefill, 32K (tok/s) | {p4[32768]:,.0f} | {p3[32768]:,.0f} |",
+            f"| Prefill, 131K (tok/s) | {p4[131072]:,.0f} | {p3[131072]:,.0f} |",
+            f"| Prefill, 262K (tok/s) | {p4[262144]:,.0f} | {p3[262144]:,.0f} |",
+            f"| Prefill, 524K (TP4) / 500K (TP3) (tok/s) | {p4[524288]:,.0f} | {p3.get(524288, p3.get(500000)):,.0f} |",
+            f"| Prefill, 1M (tok/s) | {p4[1000000]:,.0f} | {f'{p3[1000000]:,.0f}' if 1000000 in p3 else '3,952 (cold 1M)'} |",
+            f"| Short-request TTFT p50 during 131K prefill, {tp4_stall_label} or 3 / 6 (TP3) streams | {tp4_stall_cell} | {tp3_stall_cell} |",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -833,7 +931,14 @@ def render_current_state_active_settings(data: dict[str, Any]) -> str:
     up_map = {u["name"]: u for u in data["upstreams"]}
     vllm_u = up_map["vllm"]
     tl_u = up_map["tilelang"]
-    tk_u = up_map["tile_kernels"]
+    # A lock written before TileKernels left the build still lists it.
+    tk_u = up_map.get("tile_kernels")
+    tk_backend = f", DeepSeek TileKernels {tk_u['version']} (`{tk_u['tree'][:8]}`)" if tk_u else ""
+    tk_sources = (
+        f", TileKernels {tk_u['version']} ({tk_u['patch_count'] or 0} "
+        f"{'patch' if (tk_u['patch_count'] or 0) == 1 else 'patches'})"
+        if tk_u else ""
+    )
     sn_u = up_map["sparknet"]
     nccl_u = up_map["nccl"]
     cuda_u = up_map.get("cuda_toolkit")
@@ -877,15 +982,26 @@ def render_current_state_active_settings(data: dict[str, Any]) -> str:
         ),
         (
             "Served models",
-            f"`{data['served_models'][0]}` (`{data['model_repo']}`, revision `{data['model_revision']}`) and per-request GLP-steered `{data['served_models'][1]}` (`{data['glp']['repo']}`, revision `{data['glp']['revision'][:8]}`)",
+            (
+                f"`{data['served_models'][0]}` (`{data['model_repo']}`, revision `{data['model_revision']}`) and per-request GLP-steered `{data['served_models'][1]}` (`{data['glp']['repo']}`, revision `{data['glp']['revision'][:8]}`)"
+                if data.get("glp") and len(data["served_models"]) > 1
+                else f"`{data['served_models'][0]}` (`{data['model_repo']}`, revision `{data['model_revision']}`; GLP steering disabled until a matching steering vector is qualified)"
+            ),
         ),
         (
             "Kernel backend",
-            f"TileLang only (`kernel_backend: {data['kernel_backend']}`, vLLM 0493-0496): TileLang {tl_u['version']} (`{tl_u['tree'][:8]}`), DeepSeek TileKernels {tk_u['version']} (`{tk_u['tree'][:8]}`), sparknet {sn_u['version']} (`{sn_u['tree'][:8]}`) one-shot RoCE collectives; every serving kernel is TileLang including the vision tower, CED row selection, RoPE, compressor, KV writers, Engram gate/hash/gather, sparse MLA, WO projection, drafter context-KV, sampling and block verification",
+            f"TileLang only (`kernel_backend: {data['kernel_backend']}`, vLLM 0493-0496): TileLang {tl_u['version']} (`{tl_u['tree'][:8]}`){tk_backend}, sparknet {sn_u['version']} (`{sn_u['tree'][:8]}`) one-shot RoCE collectives; every serving kernel is TileLang including the vision tower, CED row selection, RoPE, compressor, KV writers, Engram gate/hash/gather, sparse MLA, WO projection, drafter context-KV, sampling and block verification",
         ),
         (
             "Sources",
-            f"Local Inference Lab `integration/karmic-kraken-beta` vLLM `{vllm_u['revision'][:8]}` + `{vllm_u['patch_series']}` ({vllm_u['patch_count']} patches, patch head `{vllm_u['patch_head'][:8]}`, tree `{vllm_u['tree'][:8]}`), TileLang {tl_u['version']} ({tl_u['patch_count']} patches), TileKernels {tk_u['version']} ({tk_u['patch_count']} patch), sparknet {sn_u['version']} ({sn_u['patch_count']} {'patch' if sn_u['patch_count'] == 1 else 'patches'}), NCCL 2.30.7 ({nccl_u['patch_count']} {'patch' if nccl_u['patch_count'] == 1 else 'patches'}, tree `{nccl_u['tree'][:8]}`){cuda_note}; direct checkpoint loader (`--load-format direct`, vLLM 0499, `VLLM_PLUGINS` empty)",
+            (
+                (
+                    f"Canonical `vllm-project/vllm` `{vllm_u['revision'][:8]}` + `{vllm_u['patch_series']}` ({vllm_u['patch_count']} patches, patch head `{vllm_u['patch_head'][:8]}`, tree `{vllm_u['tree'][:8]}`) + `packages/spark_ds41`"
+                    if "vllm-project/vllm" in (vllm_u.get("upstream") or "")
+                    else f"Local Inference Lab `integration/karmic-kraken-beta` vLLM `{vllm_u['revision'][:8]}` + `{vllm_u['patch_series']}` ({vllm_u['patch_count']} patches, patch head `{vllm_u['patch_head'][:8]}`, tree `{vllm_u['tree'][:8]}`)"
+                )
+                + f", TileLang {tl_u['version']} ({tl_u['patch_count'] or 0} {'patch' if (tl_u['patch_count'] or 0) == 1 else 'patches'}){tk_sources}, sparknet {sn_u['version']} ({sn_u['patch_count'] or 0} {'patch' if (sn_u['patch_count'] or 0) == 1 else 'patches'}), NCCL {nccl_u.get('version') or '2.30.7'} ({nccl_u['patch_count'] or 0} {'patch' if (nccl_u['patch_count'] or 0) == 1 else 'patches'}, tree `{nccl_u['tree'][:8]}`){cuda_note}; direct checkpoint loader (`--load-format direct`, `VLLM_PLUGINS` empty)"
+            ),
         ),
         (
             "Image",
@@ -950,7 +1066,7 @@ def render_current_state_active_settings(data: dict[str, Any]) -> str:
         ),
         (
             "Page-size profiles",
-            f"64 KiB selected (11 shapes); 4 KiB (`tp3-triangle-4k`) retains {tp3_4k['kv_cache_gib']} KV and a {tp3_4k['max_model_len']:,}-token limit",
+            f"64 KiB selected ({sum(1 for s in data['shapes'] if s['page_size_bytes'] == 65536)} shapes); 4 KiB (`tp3-triangle-4k`) retains {tp3_4k['kv_cache_gib']} KV and a {tp3_4k['max_model_len']:,}-token limit",
         ),
         (
             "Output head & display carve-out",
@@ -1034,6 +1150,12 @@ def render_todo_current_reference(data: dict[str, Any]) -> str:
     s6_3 = tp3_ref["stalls"].get("stall-6", {}).get("probe_ttft_p50_s")
     tp3_stall = f"{s3_3:.2f} s / {s6_3:.2f} s" if s3_3 is not None and s6_3 is not None else "—"
 
+    c32_4 = tp4_ref["runs"].get("c32", {}).get("output_tps")
+    c24_4 = tp4_ref["runs"].get("c24", {}).get("output_tps")
+    samp32_4 = tp4_ref["sampled"].get("c32", {}).get("output_tps")
+    pois32_4 = tp4_ref["runs"].get("poisson-c32", {}).get("output_tps")
+    s23_4 = tp4_ref["stalls"].get("stall-23", {}).get("probe_ttft_p50_s")
+
     lines = [
         f"Active baseline manifest: [`manifests/baselines/{data['promoted_baseline']}.json`](manifests/baselines/{data['promoted_baseline']}.json) (`{data['promoted_short']}`). "
         "Releases are judged by the release, single-stream and sampled suites, measured with Sonar (`docs/release-benchmark.md`, `scripts/sonar_table.py`). "
@@ -1042,19 +1164,51 @@ def render_todo_current_reference(data: dict[str, Any]) -> str:
         f"| Measure | `tp4-ring` (`{tp4_ref['release']}`, 1M, {shapes['tp4-ring']['max_num_seqs']} seqs, 16K batch) | `tp3-triangle` (`{tp3_ref['release']}`, 1M, {shapes['tp3-triangle']['max_num_seqs']} seqs, 6K batch) |",
         "| --- | ---: | ---: |",
         f"| Decode grid geometric mean ({tp4_ref['grid']['shape_count']} TP4 / {tp3_ref['grid']['shape_count']} TP3 shapes) | {tp4_ref['grid']['geomean_ms']:.2f} ms | {tp3_ref['grid']['geomean_ms']:.2f} ms |",
-        f"| Decode `c16`, 16 streams (output tok/s) | {tp4_ref['runs']['c16']['output_tps']:.1f} | — |",
-        f"| Decode `c8`, 8 streams (output tok/s) | {tp4_ref['runs']['c8']['output_tps']:.1f} | {tp3_ref['runs']['c8']['output_tps']:.1f} |",
-        f"| Decode `c4`, 4 streams (output tok/s) | — | {tp3_ref['runs']['c4']['output_tps']:.1f} |",
-        f"| Single-stream `c1` (output tok/s) | {tp4_ref['runs']['c1']['output_tps']:.1f} | {tp3_ref['runs']['c1']['output_tps']:.1f} |",
-        f"| Sampled `c16` / `c8` / `c1` (`temp=1.0`, output tok/s) | {tp4_ref['sampled']['c16']['output_tps']:.1f} / {tp4_ref['sampled']['c8']['output_tps']:.1f} / {tp4_ref['sampled']['c1']['output_tps']:.1f} | {tp3_ref['sampled']['c16']['output_tps']:.1f} / {tp3_ref['sampled']['c8']['output_tps']:.1f} / {tp3_ref['sampled']['c1']['output_tps']:.1f} |",
-        f"| Poisson arrivals (0.7 TP4 / 0.42 TP3 req/s, output tok/s) | {tp4_ref['runs']['poisson']['output_tps']:.1f} | {tp3_ref['runs']['poisson']['output_tps']:.1f} |",
-        f"| Source-text prefill 32K (tok/s) | {p4[32768]:,.0f} | {p3[32768]:,.0f} |",
-        f"| Prefill 131K (tok/s) | {p4[131072]:,.0f} | {p3[131072]:,.0f} |",
-        f"| Prefill 262K (tok/s) | {p4[262144]:,.0f} | {p3[262144]:,.0f} |",
-        f"| Prefill 524K (TP4) / 500K (TP3) (tok/s) | {p4[524288]:,.0f} | {p3.get(524288, p3.get(500000)):,.0f} |",
-        f"| Prefill 1M (tok/s) | {p4[1000000]:,.0f} | {f'{p3[1000000]:,.0f}' if 1000000 in p3 else '3,952'} |",
-        f"| Short-request TTFT p50 during 131K prefill (3 / 11 TP4 or 3 / 6 TP3 streams) | {tp4_ref['stalls']['stall-3']['probe_ttft_p50_s']:.2f} s / {tp4_ref['stalls']['stall-11']['probe_ttft_p50_s']:.2f} s | {tp3_stall} |",
     ]
+    if c32_4 is not None:
+        lines.append(f"| Decode `c32`, 32 streams (output tok/s) | {c32_4:.1f} | — |")
+    if c24_4 is not None:
+        lines.append(f"| Decode `c24`, 24 streams (output tok/s) | {c24_4:.1f} | — |")
+    lines.extend(
+        [
+            f"| Decode `c16`, 16 streams (output tok/s) | {tp4_ref['runs']['c16']['output_tps']:.1f} | — |",
+            f"| Decode `c8`, 8 streams (output tok/s) | {tp4_ref['runs']['c8']['output_tps']:.1f} | {tp3_ref['runs']['c8']['output_tps']:.1f} |",
+            f"| Decode `c4`, 4 streams (output tok/s) | — | {tp3_ref['runs']['c4']['output_tps']:.1f} |",
+            f"| Single-stream `c1` (output tok/s) | {tp4_ref['runs']['c1']['output_tps']:.1f} | {tp3_ref['runs']['c1']['output_tps']:.1f} |",
+        ]
+    )
+    if samp32_4 is not None:
+        lines.append(
+            f"| Sampled `c32` / `c16` / `c8` / `c1` (`temp=1.0`, output tok/s) | {samp32_4:.1f} / {tp4_ref['sampled']['c16']['output_tps']:.1f} / {tp4_ref['sampled']['c8']['output_tps']:.1f} / {tp4_ref['sampled']['c1']['output_tps']:.1f} | — / {tp3_ref['sampled']['c16']['output_tps']:.1f} / {tp3_ref['sampled']['c8']['output_tps']:.1f} / {tp3_ref['sampled']['c1']['output_tps']:.1f} |"
+        )
+    else:
+        lines.append(
+            f"| Sampled `c16` / `c8` / `c1` (`temp=1.0`, output tok/s) | {tp4_ref['sampled']['c16']['output_tps']:.1f} / {tp4_ref['sampled']['c8']['output_tps']:.1f} / {tp4_ref['sampled']['c1']['output_tps']:.1f} | {tp3_ref['sampled']['c16']['output_tps']:.1f} / {tp3_ref['sampled']['c8']['output_tps']:.1f} / {tp3_ref['sampled']['c1']['output_tps']:.1f} |"
+        )
+    if pois32_4 is not None:
+        lines.append(
+            f"| Poisson arrivals (0.7 / 1.0 TP4 or 0.42 TP3 req/s, output tok/s) | {tp4_ref['runs']['poisson']['output_tps']:.1f} / {pois32_4:.1f} | {tp3_ref['runs']['poisson']['output_tps']:.1f} |"
+        )
+    else:
+        lines.append(
+            f"| Poisson arrivals (0.7 TP4 / 0.42 TP3 req/s, output tok/s) | {tp4_ref['runs']['poisson']['output_tps']:.1f} | {tp3_ref['runs']['poisson']['output_tps']:.1f} |"
+        )
+    tp4_stall_lbl = "3 / 11 / 23 TP4" if s23_4 is not None else "3 / 11 TP4"
+    tp4_stall_val = (
+        f"{tp4_ref['stalls']['stall-3']['probe_ttft_p50_s']:.2f} s / {tp4_ref['stalls']['stall-11']['probe_ttft_p50_s']:.2f} s / {s23_4:.2f} s"
+        if s23_4 is not None
+        else f"{tp4_ref['stalls']['stall-3']['probe_ttft_p50_s']:.2f} s / {tp4_ref['stalls']['stall-11']['probe_ttft_p50_s']:.2f} s"
+    )
+    lines.extend(
+        [
+            f"| Source-text prefill 32K (tok/s) | {p4[32768]:,.0f} | {p3[32768]:,.0f} |",
+            f"| Prefill 131K (tok/s) | {p4[131072]:,.0f} | {p3[131072]:,.0f} |",
+            f"| Prefill 262K (tok/s) | {p4[262144]:,.0f} | {p3[262144]:,.0f} |",
+            f"| Prefill 524K (TP4) / 500K (TP3) (tok/s) | {p4[524288]:,.0f} | {p3.get(524288, p3.get(500000)):,.0f} |",
+            f"| Prefill 1M (tok/s) | {p4[1000000]:,.0f} | {f'{p3[1000000]:,.0f}' if 1000000 in p3 else '3,952'} |",
+            f"| Short-request TTFT p50 during 131K prefill ({tp4_stall_lbl} or 3 / 6 TP3 streams) | {tp4_stall_val} | {tp3_stall} |",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -1076,6 +1230,75 @@ def _replace_markers(text: str, blocks: dict[str, str], path_label: str) -> str:
 
 
 def render_site_html(data: dict[str, Any]) -> str:
+    return _render_site(data)[0]
+
+
+def _spark_count(n: int) -> str:
+    return _NUMBER_WORDS[n] if n < len(_NUMBER_WORDS) else str(n)
+
+
+def _shape_fabric(shape: dict[str, Any]) -> str:
+    # The page's fabricOf(): a shape is switched when its transport, or failing that its name, says so.
+    return "switched" if "switched" in (shape.get("transport") or shape["name"] or "") else "switchless"
+
+
+def site_link_shapes(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """The shapes the page's diagram can select, which are the shapes that get their own address.
+
+    As on the page, the first shape listed for a (fabric, Sparks, pipeline stages) wins; a later
+    variant of the same layout appears in the shapes table only.
+    """
+    chosen: dict[tuple[str, int, int], dict[str, Any]] = {}
+    for shape in data["shapes"]:
+        key = (_shape_fabric(shape), int(shape["nodes"]), int(shape.get("pipeline_parallel_size") or 1))
+        chosen.setdefault(key, shape)
+    return list(chosen.values())
+
+
+def render_shape_page(shape: dict[str, Any], version: str) -> str:
+    """One shape's own address: its link-preview card, then on to the page with the shape selected."""
+    name = shape["name"]
+    # The name becomes a path, a query value and a script string.
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+        raise ValueError(f"shape name {name!r} cannot be used as a site address")
+    nodes = int(shape["nodes"])
+    stages = int(shape.get("pipeline_parallel_size") or 1)
+    sparks = f"{_spark_count(nodes)} DGX Spark{'' if nodes == 1 else 's'}"
+    if _shape_fabric(shape) == "switched":
+        cabled = "through a switch"
+    else:
+        cabled = {1: "on its own", 2: "with one cable between them", 3: "cabled in a triangle"}.get(
+            nodes, "cabled in a ring"
+        )
+    if stages > 1:
+        cabled += f", as {_spark_count(stages)} pipeline stages"
+    context = int(shape["max_model_len"])
+    context_label = f"{context // 1_000_000}M" if context >= 1_000_000 else f"{round(context / 1024)}K"
+    sessions = int(shape["max_num_seqs"])
+    lead = f"{sparks[0].upper()}{sparks[1:]} {cabled}"
+    fields = {
+        "__SHAPE_TITLE__": f"switchless* · {name}: DeepSeek V4.1 Flash on {sparks}",
+        "__SHAPE_DESCRIPTION__": (
+            f"{lead}: a {context_label}-token context and {sessions} sessions at once. "
+            "Native weights, correctness first, then speed."
+        ),
+        "__SHAPE_IMAGE_ALT__": (
+            f"DeepSeek V4.1 Flash on DGX Sparks. {lead}, with the current release's context, "
+            "sessions and decode speed."
+        ),
+        "__SHAPE_NAME__": name,
+        SITE_VERSION_MARKER: version,
+    }
+    page = SITE_SHAPE_TEMPLATE.read_text()
+    for marker, value in fields.items():
+        if marker not in page:
+            raise ValueError(f"{SITE_SHAPE_TEMPLATE.relative_to(ROOT)} must contain {marker}")
+        page = page.replace(marker, html.escape(value, quote=True))
+    return page
+
+
+def _render_site(data: dict[str, Any]) -> tuple[str, str]:
+    """The page, and the digest its link-preview image addresses carry."""
     # Build a compact, deterministic JSON payload for the interactive page.
     payload = {
         "promoted_baseline": data["promoted_baseline"],
@@ -1109,17 +1332,16 @@ def render_site_html(data: dict[str, Any]) -> str:
         raise ValueError(f"{SITE_TEMPLATE.relative_to(ROOT)} must contain {SITE_DATA_MARKER} exactly once")
     # The link-preview image's URL carries a digest of the page, so a crawler that cached the
     # previous image fetches the new one whenever the page or its numbers change.
-    version = hashlib.sha256((template + embedded_json).encode()).hexdigest()[:10]
+    version = hashlib.sha256((template + SITE_SHAPE_TEMPLATE.read_text() + embedded_json).encode()).hexdigest()[:10]
     # The page description names the node counts the recipe's shapes cover; a crawler runs no script.
     counts = [int(shape["nodes"]) for shape in data["shapes"]]
-    spark_range = " to ".join(
-        _NUMBER_WORDS[n] if n < len(_NUMBER_WORDS) else str(n) for n in sorted({min(counts), max(counts)})
-    )
-    return (
+    spark_range = " to ".join(_spark_count(n) for n in sorted({min(counts), max(counts)}))
+    page = (
         template.replace(SITE_VERSION_MARKER, version)
         .replace(SITE_RANGE_MARKER, spark_range)
         .replace(SITE_DATA_MARKER, embedded_json)
     )
+    return page, version
 
 
 def render_targets(data: dict[str, Any]) -> dict[Path, str]:
@@ -1173,7 +1395,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--site-dir",
         type=Path,
-        help="also write index.html, data.json, and .nojekyll into this directory for GitHub Pages deployment",
+        help="also write index.html, data.json, .nojekyll and each shape's own address into this directory "
+        "for GitHub Pages deployment",
     )
     args = parser.parse_args(argv)
 
@@ -1218,6 +1441,14 @@ def main(argv: list[str] | None = None) -> int:
         shutil.copyfile(ROOT / "docs/logo.png", out_dir / "logo.png")
         # The committed link-preview image; the Pages workflow replaces it with a fresh render.
         shutil.copyfile(ROOT / "docs/og.png", out_dir / "og.png")
+        # Each shape's own address, and its image: the page's until the workflow renders the shape's own.
+        version = _render_site(data)[1]
+        (out_dir / "og").mkdir(exist_ok=True)
+        for shape in site_link_shapes(data):
+            shape_dir = out_dir / shape["name"]
+            shape_dir.mkdir(exist_ok=True)
+            (shape_dir / "index.html").write_text(render_shape_page(shape, version))
+            shutil.copyfile(ROOT / "docs/og.png", out_dir / "og" / f"{shape['name']}.png")
         payload = {
             k: v for k, v in data.items() if k != "suites_by_path"
         }

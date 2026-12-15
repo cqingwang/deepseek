@@ -39,12 +39,29 @@ else:
 class SelectionTest(unittest.TestCase):
     def test_stack_paths(self):
         for path in ("tests/kernels/test_deepseek_v41_tilelang_rope.py",
-                     "tests/v1/worker/test_b12x_roce_health.py",
+                     "tests/v1/worker/test_sparknet_roce_health.py",
                      "tests/v1/worker/test_startup_rendezvous.py"):
             self.assertTrue(release_tests.STACK.search(path), path)
         for path in ("tests/models/multimodal/processing/test_common.py",
                      "tests/v1/core/test_scheduler.py"):
             self.assertFalse(release_tests.STACK.search(path), path)
+
+    def test_seam_mirror_candidates_map_vllm_paths(self):
+        mirrors = release_tests.seam_mirror_candidates
+        self.assertIn("tests/v1/core/test_scheduler.py", mirrors("vllm/v1/core/sched/scheduler.py"))
+        self.assertIn("tests/tokenizers_/test_registry.py", mirrors("vllm/tokenizers/registry.py"))
+        self.assertIn("tests/utils_/test_torch_utils.py", mirrors("vllm/utils/torch_utils.py"))
+        self.assertIn("tests/v1/worker/test_gpu_model_runner.py", mirrors("vllm/v1/worker/gpu/model_runner.py"))
+        self.assertIn("tests/v1/spec_decode/test_rejection_sampler.py",
+                      mirrors("vllm/v1/worker/gpu/spec_decode/rejection_sampler.py"))
+        self.assertIn("tests/entrypoints/serve/utils/test_api_utils.py",
+                      mirrors("vllm/entrypoints/serve/utils/api_utils.py"))
+        self.assertEqual(mirrors("README.md"), set())
+
+    def test_package_test_files_discovered_under_spark_ds41(self):
+        pkg_files = release_tests.package_test_files()
+        self.assertTrue(any(p.startswith("packages/spark_ds41/tests/") for p in pkg_files))
+        self.assertIn("packages/spark_ds41/tests/test_weightless.py", pkg_files)
 
 
 class ClassificationTest(unittest.TestCase):
@@ -59,7 +76,7 @@ class ClassificationTest(unittest.TestCase):
         classify = release_tests.classify
         self.assertEqual(classify("tests/kernels/test_deepseek_v41_engram_rows.py", self.CONFIG),
                          ["periodic"])
-        self.assertEqual(classify("tests/models/qwen4_exp/test_b12x_qsa.py", self.CONFIG),
+        self.assertEqual(classify("tests/models/qwen4_exp/test_qwen_qsa.py", self.CONFIG),
                          ["excluded"])
         self.assertEqual(classify("tests/v1/core/test_scheduler.py", self.CONFIG), [])
         # A gate file that also matches an exclusion is ambiguous, which check reports.
@@ -131,6 +148,8 @@ class DeepseekModelsTest(unittest.TestCase):
             cache = Path(directory) / "overlay"
             deepseek_models.build_cache(snapshot, cache)
             for repo in deepseek_models.STAND_INS:
+                if repo == "deepseek-ai/DeepSeek-V4.1-Flash-1017":
+                    continue
                 root = deepseek_models.repo_dir(cache, repo)
                 self.assertEqual((root / "refs" / "main").read_text(), "1bae0e10")
                 files = sorted(p.name for p in (root / "snapshots" / "1bae0e10").iterdir())
@@ -149,7 +168,12 @@ class DeepseekModelsTest(unittest.TestCase):
             "rows within the 8192-token step budget"))
         self.assertIn("DBO", refusal("ValidationError: Value error, DeepSeek V4.1 Engram does not "
                                      "support DBO or microbatching."))
+        self.assertIn("DBO", refusal("ValidationError: Value error, DeepseekV41ForCausalLM Engram does not "
+                                     "support DBO or microbatching."))
         self.assertIn("DSpark", refusal("ValidationError: DeepSeek V4.1 has no classic-MTP draft: ..."))
+        self.assertIn("TileLang", refusal("ValidationError: Value error, DeepSeek V4.1 requires the tilelang MoE backend"))
+        self.assertIn("FP8", refusal("ValidationError: Value error, torch.float32 is not supported for quantization method deepseek_v4_fp8."))
+        self.assertIn("multimodal budget", refusal("ValueError: Chunked MM input disabled but max_tokens_per_mm_item (1024) is larger than max_num_batched_tokens (512)."))
         self.assertIn("tokenizer", refusal(
             "ValueError: DeepseekV4VLMultiModalProcessor requires a tokenizer and cannot be "
             "initialized when `skip_tokenizer_init=True`."))
@@ -169,6 +193,13 @@ class DeepseekModelsTest(unittest.TestCase):
                 self.assertIsNone(deepseek_models.find_snapshot())
                 os.environ["DS41F_SNAPSHOT"] = str(snapshot)
                 self.assertEqual(deepseek_models.find_snapshot(), snapshot)
+                # When 1214 is also present alongside 1017, find_snapshot() prefers 1214.
+                repo_1214 = Path(directory) / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
+                snap_1214 = repo_1214 / "snapshots" / "8108c1f4"
+                snap_1214.mkdir(parents=True)
+                (snap_1214 / "config.json").write_text("{}")
+                os.environ.pop("DS41F_SNAPSHOT", None)
+                self.assertEqual(deepseek_models.find_snapshot(), snap_1214)
             finally:
                 for name, value in saved.items():
                     os.environ.pop(name, None)

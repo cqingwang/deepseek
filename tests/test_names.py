@@ -38,7 +38,7 @@ class SourceLabelTest(unittest.TestCase):
         self.assertEqual(source_labels.get({"local.spark3.vllm.tree": TREE}, "vllm.tree"), TREE)
         self.assertEqual(source_labels.get({"local.spark-ds41f.vllm.tree": TREE}, "vllm.tree"), TREE)
         self.assertIsNone(source_labels.get({}, "vllm.tree"))
-        self.assertIsNone(source_labels.get({"local.spark3.b12x.tree": TREE}, "vllm.tree"))
+        self.assertIsNone(source_labels.get({"local.spark3.nccl.tree": TREE}, "vllm.tree"))
 
     def test_the_current_name_wins_and_names_what_is_missing(self) -> None:
         both = {"local.spark3.vllm.tree": "old", "local.spark-ds41f.vllm.tree": "new"}
@@ -121,6 +121,9 @@ def start_problems(cluster: dict, ps: str, image_labels: dict | None = None) -> 
             return subprocess.CompletedProcess(command, 0, labels, "")
         if command[:2] == ("docker", "inspect"):
             return subprocess.CompletedProcess(command, 1, "", "no such container")
+        if command[:3] == ("python3", "-c", spark._NODE_MODEL_CHECK):
+            complete = {"config": True, "shards": 1, "dangling": [], "absent": []}
+            return subprocess.CompletedProcess(command, 0, json.dumps(complete), "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     cluster = copy.deepcopy(cluster)

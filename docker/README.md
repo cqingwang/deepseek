@@ -1,21 +1,25 @@
 # Image build
 
-`docker/Dockerfile` builds the promoted image: Local Inference Lab's
-karmic-kraken-beta vLLM and B12X (while the lock lists it; see
-[Locks without B12X](#locks-without-b12x)) with the local patch series, plus TileLang,
-DeepSeek's TileKernels and sparknet for the promoted TileLang kernel family
-(the `runtime-tilelang-sparknet` stage), on the canonical
-vLLM ARM64 nightly `af1c0149`. Only vLLM's `_C_stable_libtorch` and
-`_moe_C_stable_libtorch` are rebuilt, for SM121, and NCCL 2.30.7 (the base
-image's version) is rebuilt from its release tag with `patches/nccl`, replacing
-the wheel's `libnccl.so.2`; the image build checks the installed library's
-version and checksum. The CUDA toolkit is the base image's CUDA 13.0.2 unless the lock
-selects another ([CUDA toolkit](#cuda-toolkit)). FlashInfer 0.6.18.post1 comes from the
-base image. The r1 and r2 images came from the same recipe in
-`experiments/2026-09-23-karmic-kraken-reference/`; r3 was the first built by
-`bin/spark build`. Images are tagged `spark-ds41f:<vLLM base>-<release>` (for example
-`spark-ds41f:19f2c20ed4d6-MMDD`); images before the release after spark-ds41f-1022 were
-tagged `vllm-ds41f-kkref:*`, and their tags stay as built.
+`docker/Dockerfile` builds the serving image from the pinned sources in the
+selected `upstreams.lock.json` and patch series:
+
+- **Canonical builds (`candidate-78` onward, `runtime-core-canonical`):** starts
+  from `docker.io/vllm/vllm-openai:cu135-nightly` (native CUDA 13.5, PyTorch 2.16,
+  Python 3.14, FlashInfer), overlays canonical `vllm-project/vllm` with thin seam
+  patches, installs the in-repo `packages/spark_ds41` wheel, rebuilds NCCL
+  `v2.32.3-1` with switchless-ring patches, and layers TileLang `v0.1.16` and
+  `sparknet` (`runtime-tilelang-sparknet`). Images up to `candidate-82-r21` and
+  `spark-ds41f-1209` also installed DeepSeek's TileKernels, which no serving
+  module imported.
+- **Historical release builds (`spark-ds41f-1126` and earlier):** start from the
+  `af1c0149` nightly base image (`runtime-core` / `runtime-core-cuda-13-5`),
+  rebuild vLLM's `_C_stable_libtorch` and `_moe_C_stable_libtorch` extensions for
+  SM121 against CUTLASS headers, rebuild NCCL `2.30.7`, and layer TileLang,
+  TileKernels, and `sparknet`.
+
+Release images are tagged `spark-ds41f:<release>` (for example `spark-ds41f:1209`,
+`spark-ds41f:1126`), and release candidates are tagged `spark-ds41f:candidate-<N>`
+(for example `spark-ds41f:candidate-81`). Historical pre-`1025` tags stay as built.
 
 ```sh
 bin/spark build prepare        # create or repair the build directory
@@ -30,7 +34,7 @@ bin/spark build smoke          # rerun the GPU import smoke
 `upstreams.lock.json` and the source manifest it names determine every build
 input:
 
-- the vLLM and NCCL revisions, and B12X's while the lock lists it;
+- the vLLM and NCCL revisions, plus TileLang and `sparknet`;
 - the patch-series fingerprints, recorded patch heads, and trees;
 - the CUTLASS revision;
 - the CuTe DSL wheel lock;
@@ -40,12 +44,11 @@ input:
 A hash of those inputs names the directory:
 
 ```
-.work/build/vllm-<12>-b12x-<12>-<input hash>/
+.work/build/vllm-<12>-<input hash>/
   inputs.json            # the inputs and a content digest of each context
-  src/vllm, src/b12x, src/nccl  # pinned revision + git am of patches/*/series
+  src/vllm, src/nccl     # pinned revision + git am of patches/*/series
   src/cutlass            # pinned CUTLASS revision (headers only)
   context/vllm-source    # clean exports: no .git, no bytecode
-  context/b12x-source
   context/nccl-source
   context/cutlass-source
   context/cutlass-dsl-wheels   # hash-verified wheels
@@ -55,9 +58,8 @@ A hash of those inputs names the directory:
   images/<image id>.json # receipt for each image built from it
 ```
 
-A lock that lists the optional `tilelang` and `tile_kernels` sources adds
-`src/tilelang` (with its submodules), `src/tile_kernels` and their
-`*-source` contexts; see [TileLang kernel backend](#tilelang-kernel-backend).
+A lock that lists the optional `tilelang` source adds `src/tilelang` (with its
+submodules) and its `*-source` context; see [TileLang kernel backend](#tilelang-kernel-backend).
 
 The same lock always yields the same directory with the same contents.
 
@@ -86,9 +88,8 @@ umask and are identical on every host. The earlier recipe copied whole
 checkouts, which put about 100 MB of `.git` history into the image and
 changed the build cache key on every fresh clone.
 
-**CI:** CI runs `bin/spark build prepare --only vllm` and `--only b12x` to
-check that the series still apply and reproduce the recorded trees, and
-`--only vllm,tilelang,tile_kernels` for the TileLang candidate.
+**CI:** CI runs `bin/spark build prepare --only vllm,tilelang` to
+check that the series still apply and reproduce the recorded trees.
 
 **Missing patches:** a series entry whose patch file does not exist yet stops
 `prepare`, `check` and `image` with the missing path. `prepare --only` still
@@ -96,19 +97,22 @@ prepares the other parts.
 
 ## TileLang kernel backend
 
-For a lock that lists `tilelang` and `tile_kernels`
+For a lock that lists `tilelang`
 ([scripts/kernel_backend.py](../scripts/kernel_backend.py)), `prepare` checks out
 TileLang's submodules recursively at the commits the patched tree records and
 refuses commits that differ from the source manifest. `build image` passes
-their contexts, `TILELANG_*` and `TILE_KERNELS_*` arguments (revision, patch
-head, tree and version), the compile jobs as `TILELANG_COMPILE_JOBS`, and
-`RUNTIME_STAGE=runtime-tilelang`. That stage starts from the B12X runtime
-stage (`TILELANG_BASE_STAGE=runtime`; `runtime-core` for a lock without B12X),
-builds wheels of both, replaces the base image's `tilelang` 0.1.12,
-installs TileKernels without dependencies, and checks the installed files,
-versions and every shared `apache-tvm-ffi` and `tilelang` requirement. The
-image gains `local.spark-ds41f.tilelang.*` and `local.spark-ds41f.tile_kernels.*`
-labels, and the GPU smoke imports both packages.
+its context, the `TILELANG_*` arguments (revision, patch head, tree and
+version), the compile jobs as `TILELANG_COMPILE_JOBS`, and
+`RUNTIME_STAGE=runtime-tilelang`. That stage starts from `TILELANG_BASE_STAGE`
+(`runtime-core-canonical` or `runtime-core`),
+builds its wheel, replaces the base image's `tilelang` 0.1.12, removes any
+`tile_kernels` package, and checks the installed files, the version and every
+shared `apache-tvm-ffi` and `tilelang` requirement. The image gains
+`local.spark-ds41f.tilelang.*` labels, and the GPU smoke imports the package.
+
+A lock written before TileKernels left the build may still list `tile_kernels`.
+The build ignores that entry; `doctor` still checks the image tree its profile
+records, because that image carries the package.
 
 Without those sources the command has no new argument, BuildKit skips the
 TileLang stages and their contexts, and the image is the unchanged `runtime`
@@ -161,7 +165,7 @@ A lock that lists the toolkit builds with CUDA 13.5:
   reinstall, checks `nvcc`/`ptxas` 13.5.37 (also as `cuda.pathfinder` finds them),
   `libcublasLt` 131000 through both paths, the `nvidia/cu13` libraries and `libcudart`
   13050, and labels the image `local.spark-ds41f.cuda.version=13.5.37`, which
-  `build image --apply` checks; the B12X and TileLang runtimes build on it.
+  `build image --apply` checks; the TileLang runtime builds on it.
 
 To refresh the lockfile, list what apt would install in the base image (no payload is
 downloaded) and take each file's size and SHA-256 from the repository's signed index:
@@ -213,20 +217,6 @@ CUDA toolkit; a lock without it builds exactly as before, with no torch stage an
   that release, loads the patched library and no other, and that torchvision runs.
 - The image carries `local.spark-ds41f.torch.version`, which `build image` compares with
   the lock.
-
-## Locks without B12X
-
-`runtime-core` holds everything but B12X (the vLLM tree and its two rebuilt
-extensions, NCCL, the CuTe DSL wheels, liburing for the io_uring readers vLLM
-builds at first use); `runtime` adds B12X on it, with its labels and its checks. A
-lock that lists `b12x` (spark-ds41f-1025 and earlier) builds as before, in the
-same `vllm-<12>-b12x-<12>-<input hash>` directory. From the release after next the
-lock leaves B12X out: `prepare` makes no `src/b12x` or `context/b12x-source` (the
-directory is `vllm-<12>-<input hash>`), `build image` passes
-`TILELANG_BASE_STAGE=runtime-core`, so BuildKit never reads a `b12x-source`
-context, the image has no `local.spark-ds41f.b12x.*` labels, and the GPU smoke
-imports no B12X module and checks that B12X is not installed. A lock without B12X
-must list the TileLang sources ([docs/upstreams.md](../docs/upstreams.md#locks-without-b12x)).
 
 ## Without FlashInfer's precompiled kernels
 

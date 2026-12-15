@@ -1,16 +1,12 @@
 """Kernel backend policy: which library runs the DS4.1 model compute kernels.
 
-TileLang is the promoted backend (r6): it selects the TileLang compiler,
-DeepSeek's TileKernels and the DS4.1 TileLang kernels in the vLLM patch stack,
-with sparknet's one-shot collectives. The promoted configurations name it
-explicitly. A configuration without ``kernel_backend`` means B12X, as every
-configuration recorded before r6 does. NCCL and the B12X checkpoint loader are
-outside this policy: both backends keep them.
+TileLang is the only supported compute backend: it selects the TileLang compiler
+and the DS4.1 TileLang kernels, with sparknet's one-shot collectives. Promoted configurations name ``"kernel_backend": "tilelang"``
+explicitly.
 
-Until the vLLM series retired its kernel-family switch, TileLang also needed
-``VLLM_DS41_KERNEL_BACKEND=tilelang`` (vLLM defaulted to B12X). A series without
-the switch records the ``tilelang-only`` capability; its configurations must not
-set the variable, which that vLLM no longer reads.
+A series without the retired kernel-family switch records the ``tilelang-only``
+capability; its configurations must not set ``VLLM_DS41_KERNEL_BACKEND``, which
+vLLM no longer reads.
 """
 
 from __future__ import annotations
@@ -21,15 +17,9 @@ from pathlib import PurePosixPath
 import source_labels
 
 
-# The backend of a configuration that does not name one (every record before r6).
-DEFAULT = "b12x"
-# Serve arguments and the environment value each backend requires.
+DEFAULT = "tilelang"
+# Serve arguments each backend requires.
 BACKENDS = {
-    "b12x": {
-        "--attention-backend": "B12X",
-        "--linear-backend": "b12x",
-        "--moe-backend": "b12x",
-    },
     "tilelang": {
         "--attention-backend": "TILELANG",
         "--linear-backend": "tilelang",
@@ -38,9 +28,12 @@ BACKENDS = {
 }
 ENVIRONMENT = "VLLM_DS41_KERNEL_BACKEND"
 CACHE_ENVIRONMENT = "TILELANG_CACHE_DIR"
-# The TileLang backend needs these optional build sources, this capability in
-# the vLLM source manifest record, and an image built from them.
-SOURCES = ("tilelang", "tile_kernels")
+# The TileLang backend needs this optional build source, this capability in
+# the vLLM source manifest record, and an image built from it.
+SOURCES = ("tilelang",)
+# Sources the build no longer installs. A lock written before their removal may
+# list one: its image carries the source, so the image tree is still checked.
+RETIRED_SOURCES = ("tile_kernels",)
 CAPABILITY = "tilelang-kernels"
 # A vLLM series whose DS4.1 model has no kernel-family switch: TileLang is its only
 # family and VLLM_DS41_KERNEL_BACKEND is gone.
@@ -128,7 +121,6 @@ def source_problems(cluster: dict, upstreams: dict, manifest: dict) -> list[str]
                 "drop it from the environment"
             )
     elif value != "tilelang":
-        # The series still has the switch, which defaults to B12X.
         errors.append(f"kernel_backend tilelang requires {ENVIRONMENT}=tilelang")
     labels = cluster.get("container", {}).get("expected_labels", {})
     manifest_name = upstreams.get("source_manifest", "source.json")
@@ -138,7 +130,8 @@ def source_problems(cluster: dict, upstreams: dict, manifest: dict) -> list[str]
         else "; a profile for a patched image must set its own upstreams_config lock and source_manifest "
              "(then run bin/spark --cluster-config <profile> build prepare --lock)"
     )
-    for name in ("vllm", *SOURCES):
+    retired = [name for name in RETIRED_SOURCES if name in upstreams.get("sources", {})]
+    for name in ("vllm", *SOURCES, *retired):
         tree = manifest.get(name, {}).get("expected_tree")
         actual = source_labels.get(labels, f"{name}.tree")
         if tree is None or actual != tree:
@@ -147,12 +140,4 @@ def source_problems(cluster: dict, upstreams: dict, manifest: dict) -> list[str]
                 f"{source_labels.key(labels, f'{name}.tree')} to match its source manifest tree "
                 f"({manifest_name}: expected {tree!r}, profile has {actual!r}){upstreams_hint}"
             )
-    if (
-        "b12x" not in upstreams.get("sources", {})
-        and source_labels.get(labels, "b12x.tree") is not None
-    ):
-        errors.append(
-            f"kernel_backend tilelang without b12x requires omitting "
-            f"{source_labels.key(labels, 'b12x.tree')} from container.expected_labels"
-        )
     return errors

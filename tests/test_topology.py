@@ -17,18 +17,17 @@ import spark_ds41f as spark
 topology = spark.topology
 
 
-# A configuration recorded before sparknet, without fabric.transport: r5p's B12X
+# A configuration recorded before sparknet, without fabric.transport: r5p's
 # TP3 configuration, which ran RoCEnante's direct-peer collectives.
-B12X_BASE = "experiments/2026-10-05-tilelang-r6/r5p/cluster-64k.json"
+PRE_SPARKNET_BASE = "experiments/2026-10-05-tilelang-r6/r5p/cluster-64k.json"
 
 
 class TopologyTest(unittest.TestCase):
     def setUp(self):
         # The recipe's triangle (sparknet's oneshot-direct) is the base the tooling generates from.
         self.base = spark.read_cluster("config/cluster.json", "tp3-triangle")
-        nodes_file = "config/nodes.json" if (ROOT / "config/nodes.json").is_file() else "config/nodes.example.json"
-        self.three = spark.read_json(nodes_file)
-        # The site map (or CI's example map) names the API head.
+        # This fixture is a triangle even on a host configured for another shape.
+        self.three = spark.read_json("config/nodes.example.json")
         head = next(node for node in self.three["nodes"] if node.get("head"))
         self.base["distributed"]["master_addr"] = head["management_ip"]
         self.four = spark.read_json("config/examples/nodes-ring4.json")
@@ -58,9 +57,14 @@ class TopologyTest(unittest.TestCase):
             expected.update(VLLM_HOST_IP=node["management_ip"], NCCL_IB_HCA="=" + ",".join(hcas),
                             SPARKNET_ROCE_PEER_HCAS=json.dumps(node["roce_peer_hcas"], separators=(",", ":")),
                             SPARKNET_ROCE_TOPOLOGY="direct")
-            if "roce_gid_index" in node:
-                expected.update(NCCL_IB_GID_INDEX=str(node["roce_gid_index"]),
-                                SPARKNET_ROCE_GID_INDEX=str(node["roce_gid_index"]))
+            if topology.gid_pinned(self.base):
+                if "roce_gid_index" in node:
+                    expected.update(NCCL_IB_GID_INDEX=str(node["roce_gid_index"]),
+                                    SPARKNET_ROCE_GID_INDEX=str(node["roce_gid_index"]))
+            elif "roce_subnets" in node:
+                expected["SPARKNET_ROCE_SUBNETS"] = json.dumps(
+                    dict(sorted(node["roce_subnets"].items())), separators=(",", ":")
+                )
             self.assertEqual(topology.node_environment(self.base, node), expected)
             command = spark.expected_command(self.base, node)
             self.assertEqual(command[:len(self.base["serve_args"])], self.base["serve_args"])
@@ -113,7 +117,7 @@ class TopologyTest(unittest.TestCase):
             changed = copy.deepcopy(self.base)
             changed["fabric"]["transport"] = mode
             self.assertIn(f"unknown fabric transport {mode!r}", topology.problems(changed, self.three))
-        recorded = spark.read_json(B12X_BASE)
+        recorded = spark.read_json(PRE_SPARKNET_BASE)
         recorded["distributed"]["master_addr"] = self.base["distributed"]["master_addr"]
         self.assertIsNone(topology.transport(recorded))
         self.assertTrue(any("fabric.transport is required" in p for p in topology.problems(recorded, self.three)))
@@ -198,16 +202,20 @@ class TopologyTest(unittest.TestCase):
         [extra] = topology.gid_subnet_problems(node, output + "\nrocep1s0f0 2 RoCEv2 ::ffff:192.0.2.1 en0")
         self.assertIn("also has an IPv4 RoCE v2 GID outside 10.40.0.0/24 (192.0.2.1 at index 2); NCCL takes", extra)
         self.assertEqual(topology.gid_subnet_problems(node, "rocep1s0f0 missing\n" + "\n".join(lines[1:])), [])
-        # A configuration that pins a slot (here NCCL's, moved per node) must also find the GID there.
+        # By default the promoted ring finds GIDs by subnet address; a configuration
+        # that pins a slot (here NCCL's, moved per node) must also find the GID there.
+        self.assertFalse(topology.gid_pinned(self.ring))
+        pinned = copy.deepcopy(self.ring)
+        pinned["environment"]["NCCL_IB_GID_INDEX"] = "3"
         node["roce_gid_index"] = 4
-        self.assertTrue(topology.gid_pinned(self.ring))
-        self.assertEqual(spark.roce_gid_pins(self.ring, node), {4: ["NCCL_IB_GID_INDEX"]})
-        self.assertEqual(spark.roce_gid_findings(self.ring, node, output), [])
-        moved = spark.roce_gid_findings(self.ring, node, output.replace(" 4 RoCEv2", " 5 RoCEv2"))
+        self.assertTrue(topology.gid_pinned(pinned))
+        self.assertEqual(spark.roce_gid_pins(pinned, node), {4: ["NCCL_IB_GID_INDEX"]})
+        self.assertEqual(spark.roce_gid_findings(pinned, node, output), [])
+        moved = spark.roce_gid_findings(pinned, node, output.replace(" 4 RoCEv2", " 5 RoCEv2"))
         self.assertEqual(len(moved), len(node["roce_subnets"]))
         self.assertIn("dgx1: rocep1s0f0 GID index 4 (fixed by NCCL_IB_GID_INDEX) is empty; its IPv4 RoCE v2 GID is "
                       "at index 5; re-activate en0 with nmcli while nothing uses RDMA", moved)
-        missing = spark.roce_gid_findings(self.ring, node, "rocep1s0f0 missing\n" + "\n".join(lines[1:]))
+        missing = spark.roce_gid_findings(pinned, node, "rocep1s0f0 missing\n" + "\n".join(lines[1:]))
         self.assertEqual(missing, ["dgx1: RDMA device rocep1s0f0 is missing"])
 
     def test_probe_is_bounded_and_does_not_share_serving_ipc(self):
@@ -254,7 +262,14 @@ class TopologyTest(unittest.TestCase):
         experiment = "experiments/2026-10-04-tilelang-1m"
         cluster = spark.read_json(f"{experiment}/candidate.json")
         cluster["distributed"]["master_addr"] = next(n for n in self.four["nodes"] if n.get("head"))["management_ip"]
-        return cluster, spark.read_json(f"{experiment}/upstreams.lock.json")
+        lock = spark.read_json(f"{experiment}/upstreams.lock.json")
+        active = set(spark.BUILD_PROJECTS) | set(spark.LISTED_BUILD_PROJECTS)
+        lock["sources"] = {
+            name: source
+            for name, source in lock["sources"].items()
+            if name in active or source.get("kind") != "git"
+        }
+        return cluster, lock
 
     def test_oneshot_ring4_runs_sparknet_under_its_own_names(self):
         cluster, lock = self.sparknet()

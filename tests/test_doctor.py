@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import os
 import struct
 import subprocess
 import sys
@@ -104,7 +105,7 @@ FAN_WORKING = (
     "grub_splash=0\n"
     "idle_services=\n"
     "kernel=7.0.0-1019-nvidia\n"
-    "fan_dkms=dgx-spark-fan-control/0.1.4, 7.0.0-1019-nvidia, aarch64: installed\n"
+    "fan_dkms=dgx-spark-fan-control/0.1.5, 7.0.0-1019-nvidia, aarch64: installed\n"
     "fan_module=1\n"
     "fan_cooling_device=1\n"
     "fan_service=installed\n"
@@ -240,6 +241,54 @@ class NvmeCoalescingTest(unittest.TestCase):
             "dgx4", facts(nvme_coalescing="nvme0:", nvme_coalescing_service="masked"))
         self.assertEqual(len(warnings), 1)
         self.assertIn("cannot read", warnings[0])
+
+
+class HardwareClockWriteTest(unittest.TestCase):
+    def test_unsynchronised_kernel_passes(self) -> None:
+        # chrony without rtcsync: time is kept, STA_UNSYNC stays set, no write.
+        self.assertEqual(spark.hardware_clock_write_warnings(
+            "dgx1", facts(kernel_clock="1|rtc-efi")), [])
+
+    def test_missing_fact_passes(self) -> None:
+        self.assertEqual(spark.hardware_clock_write_warnings("dgx1", facts()), [])
+
+    def test_synchronised_kernel_is_reported_with_its_fix(self) -> None:
+        warnings = spark.hardware_clock_write_warnings(
+            "sp4", facts(kernel_clock="0|rtc-efi,acpi-tad"))
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], spark.Warn)
+        self.assertIn("rtc-efi,acpi-tad", warnings[0])
+        self.assertIn("docs/recovery.md", warnings[0])
+        self.assertIn("sudo scripts/configure-time-sync", warnings[0])
+
+    def test_no_hardware_clock_device_passes(self) -> None:
+        # efi_rtc_driver_init and acpi_tad blacklisted: nothing to write to.
+        self.assertEqual(spark.hardware_clock_write_warnings(
+            "dgx1", facts(kernel_clock="0|")), [])
+
+    def test_unreadable_status_is_reported(self) -> None:
+        warnings = spark.hardware_clock_write_warnings("dgx2", facts(kernel_clock="|rtc-efi"))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("cannot read", warnings[0])
+
+    def test_warning_becomes_a_recommendation(self) -> None:
+        summary = spark.summarize_live_warnings(
+            spark.hardware_clock_write_warnings("sp4", facts(kernel_clock="0|rtc-efi"))
+            + spark.hardware_clock_write_warnings("dgx4", facts(kernel_clock="0|rtc-efi")))
+        self.assertEqual(summary, [
+            "recommend: stop hardware clock writes (sp4, dgx4) -> run: sudo scripts/configure-time-sync"])
+
+    def test_script_is_executable(self) -> None:
+        script = spark.ROOT / "scripts/configure-time-sync"
+        self.assertTrue(os.access(script, os.X_OK))
+        self.assertIn(script.name, spark.HARDWARE_CLOCK_FIX)
+
+    def test_query_reads_no_hardware_clock(self) -> None:
+        # A hardware clock read is an embedded-controller transaction; the query stays off it.
+        query = spark.HOST_FACTS_QUERY
+        self.assertIn("kernel_clock=", query)
+        for word in ("hwclock", "timedatectl", "since_epoch", "/dev/rtc"):
+            self.assertNotIn(word, query)
 
 
 class NvmeApstTest(unittest.TestCase):
@@ -395,8 +444,9 @@ class FanControlTest(unittest.TestCase):
             "dgx3", facts(fan_dkms="dgx-spark-fan-control/0.1.3, 7.0.0-1019-nvidia, aarch64: installed")
         )
         self.assertEqual(len(problems), 1)
-        self.assertIn("is 0.1.3 for 7.0.0-1019-nvidia, and this recipe uses 0.1.4", problems[0])
-        self.assertIn("blob/v0.1.4/docs/maintenance.md", problems[0])
+        self.assertIn("is 0.1.3 for 7.0.0-1019-nvidia, and this recipe uses 0.1.5", problems[0])
+        self.assertIn("upgrade with scripts/install-fan-control between jobs", problems[0])
+        self.assertIn("blob/v0.1.5/docs/maintenance.md", problems[0])
 
     def test_unloaded_module_is_reported(self) -> None:
         problems = spark.fan_control_problems("dgx3", facts(fan_module="0"))
@@ -407,7 +457,26 @@ class FanControlTest(unittest.TestCase):
         # its capability read and it refuses to register the cooling device.
         problems = spark.fan_control_problems("dgx3", facts(fan_cooling_device="0"))
         self.assertEqual(len(problems), 1)
-        self.assertIn("cooling device is missing", problems[0])
+        self.assertIsInstance(problems[0], spark.Warn)
+        self.assertIn("the driver refused this unit at probe", problems[0])
+        # The driver logs with hyphens: the module's name finds only the boot taint line.
+        self.assertIn("sudo dmesg | grep -i dgx-ec", problems[0])
+        self.assertIn("set host.fan_control to false under set in config/site.json", problems[0])
+
+    def test_refused_unit_is_not_sent_back_to_the_installer(self) -> None:
+        # Four units of another vendor's P4242: one line, and not the install recommendation.
+        raw = [problem for node in ("dgx1", "dgx2", "dgx3", "dgx4")
+               for problem in spark.fan_control_problems(node, facts(fan_cooling_device="0"))]
+        summary = spark.summarize_live_warnings(raw)
+        self.assertEqual(len(summary), 1)
+        self.assertIn("read why the fan driver refused the unit, or set host.fan_control false in "
+                      "config/site.json (dgx1, dgx2, dgx3, dgx4) -> run: sudo dmesg | grep -i dgx-ec",
+                      summary[0])
+        self.assertNotIn("scripts/install-fan-control", summary[0])
+
+    def test_site_without_fan_control_reports_nothing(self) -> None:
+        self.assertEqual(
+            spark.fan_control_problems("dgx3", facts(fan_cooling_device="0"), fan_control=False), [])
 
     def test_missing_service_warns(self) -> None:
         # bench needs it; serving does not, so doctor must not fail a live cluster.
@@ -755,7 +824,7 @@ IMAGE_ENV = [
     "CUDA_VERSION=13.0.2",
     "NVIDIA_VISIBLE_DEVICES=all",
     "NVIDIA_DRIVER_CAPABILITIES=compute,utility",
-    "PYTHONPATH=/opt/spark3/candidate/vllm:/opt/spark3/candidate/b12x",
+    "PYTHONPATH=/opt/spark3/candidate/vllm",
     "SPARKNET_ROCE_CACHE_DIR=/opt/sparknet/roce",
     "VLLM_USAGE_SOURCE=production-docker-image",
 ]
@@ -804,10 +873,10 @@ class LiveEnvironmentTest(unittest.TestCase):
         self.assertNotIn("live cluster matches", output.getvalue())
 
     def test_changed_value_is_reported(self) -> None:
-        live = container_env({**self.wanted, "VLLM_DS41_KERNEL_BACKEND": "b12x"})
+        live = container_env({**self.wanted, "VLLM_DS41_KERNEL_BACKEND": "triton"})
         self.assertEqual(
             spark.environment_problems("dgx2", self.wanted, live, IMAGE_ENV),
-            ["dgx2: VLLM_DS41_KERNEL_BACKEND='b12x', expected 'tilelang'"],
+            ["dgx2: VLLM_DS41_KERNEL_BACKEND='triton', expected 'tilelang'"],
         )
 
     def test_missing_variable_is_reported(self) -> None:
@@ -975,7 +1044,7 @@ class MountTestScriptTest(unittest.TestCase):
 class ClusterReplaceTest(unittest.TestCase):
     """start --replace stops every node's old container (concurrently) and rolls back on failure."""
 
-    def run_start(self, fail_rename_on=None, fail_launch_on=None):
+    def run_start(self, fail_rename_on=None, fail_launch_on=None, capture_error=None):
         import argparse
         from unittest import mock
 
@@ -1013,7 +1082,8 @@ class ClusterReplaceTest(unittest.TestCase):
             mock.patch.object(spark, "memguard_is_active",
                               side_effect=lambda c, n, node: node["name"] in guards),
             mock.patch.object(spark, "run_ssh", side_effect=run_ssh),
-            mock.patch.object(spark, "preserve_failed_start_logs", return_value=None),
+            mock.patch.object(spark, "preserve_failed_start_logs", return_value=None,
+                              side_effect=capture_error),
             mock.patch.object(spark, "restore_containers"),
             mock.patch.object(spark, "wait_for_memory_recovery",
                               side_effect=lambda c, n, stopped: calls.append(
@@ -1030,6 +1100,11 @@ class ClusterReplaceTest(unittest.TestCase):
         finally:
             for patch in patches:
                 patch.stop()
+
+    def test_failed_log_capture_does_not_skip_rollback(self) -> None:
+        code, _, restore = self.run_start(fail_launch_on="dgx1", capture_error=OSError("disk full"))
+        self.assertEqual(code, 1)
+        restore.assert_called_once()
 
     def test_every_old_container_is_stopped_and_its_backup_removed(self) -> None:
         code, calls, restore = self.run_start()
@@ -1144,6 +1219,8 @@ class CpusetTest(unittest.TestCase):
         self.assertEqual(spark.cpuset_problems("n", "5-9,15-19", "15-19,5-9", self.CAPACITIES), [])
         self.assertIn("runs on CPUs all", spark.cpuset_problems("n", "5-9,15-19", "", self.CAPACITIES)[0])
         self.assertIn("not this node's fast cores", spark.cpuset_problems("n", "0-9", "0-9", self.CAPACITIES)[0])
+        self.assertEqual(spark.cpuset_problems("n", "0-9,15-19", "0-9,15-19", self.CAPACITIES, extra_cpus="0-4"), [])
+        self.assertIn("fast + proxy cores", spark.cpuset_problems("n", "0-9", "0-9", self.CAPACITIES, extra_cpus="0-4")[0])
 
 
 class GLPTest(unittest.TestCase):
@@ -1497,35 +1574,43 @@ class IdentifierAlignmentTest(unittest.TestCase):
     def test_arm_notes_and_lock_identifiers_are_checked_and_synced(self) -> None:
         import copy
 
-        lock = copy.deepcopy(spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-33/upstreams.lock.json"))
+        lock = copy.deepcopy(spark.read_json("upstreams.lock.json"))
         manifest = copy.deepcopy(spark.read_json(lock["source_manifest"]))
-        arm = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-33/tp4.json")
+        arm = spark.read_cluster("config/cluster.json", "tp4-ring")
         self.assertEqual(spark.source_identifier_problems(lock, manifest), [])
         self.assertEqual(spark.arm_note_problems(arm, lock, manifest), [])
 
+        expected_head = manifest["vllm"]["patch_head"][:8]
+        expected_tree = manifest["vllm"]["expected_tree"][:8]
+        patches = spark.active_series_patches(ROOT / lock["sources"]["vllm"]["patch_series"])
+        last_num = patches[-1].split("-", 1)[0]
+        wrong_end = "0001" if last_num != "0001" else "0002"
+
         stale_arm = copy.deepcopy(arm)
         stale_arm["notes"] = (
-            "candidate-33 at tp4-ring: candidate-27 + #790; "
-            "vLLM 0568..0636 (patch head 2c2d396f, tree 88468fc7)."
+            f"test arm at tp4-ring: vLLM 0001..{wrong_end} (patch head deadbeef, tree cafebabe)."
         )
         problems = spark.arm_note_problems(stale_arm, lock, manifest)
         self.assertEqual(len(problems), 3)
-        self.assertTrue(any("patch head 2c2d396f, expected 10bef730" in p for p in problems))
-        self.assertTrue(any("vllm tree 88468fc7, expected 354fd6e6" in p for p in problems))
-        self.assertTrue(any("vLLM 0568..0636" in p and "ends at 0663" in p for p in problems))
+        self.assertTrue(any(f"patch head deadbeef, expected {expected_head}" in p for p in problems))
+        self.assertTrue(any(f"vllm tree cafebabe, expected {expected_tree}" in p for p in problems))
+        self.assertTrue(any(f"vLLM 0001..{wrong_end}" in p and f"ends at {last_num}" in p for p in problems))
 
         synced_notes = spark.sync_arm_notes(stale_arm["notes"], lock, manifest)
-        self.assertIn("vLLM 0568..0663 (patch head 10bef730, tree 354fd6e6)", synced_notes)
+        self.assertIn(
+            f"vLLM 0001..{last_num} (patch head {expected_head}, tree {expected_tree})",
+            synced_notes,
+        )
         stale_arm["notes"] = synced_notes
         self.assertEqual(spark.arm_note_problems(stale_arm, lock, manifest), [])
 
         stale_lock = copy.deepcopy(lock)
-        stale_lock["sources"]["vllm"]["expected_tree"] = "88468fc7" + "0" * 32
+        stale_lock["sources"]["vllm"]["expected_tree"] = "cafebabe" + "0" * 32
         stale_manifest = copy.deepcopy(manifest)
-        stale_manifest["vllm"]["patch_count"] = 512
+        stale_manifest["vllm"]["patch_count"] = 999
         lock_problems = spark.source_identifier_problems(stale_lock, stale_manifest)
         self.assertTrue(any("lock expected_tree" in p for p in lock_problems))
-        self.assertTrue(any("patch_count is 512" in p for p in lock_problems))
+        self.assertTrue(any("patch_count is 999" in p for p in lock_problems))
 
 
 class QualifiedRecipeProblemsTest(unittest.TestCase):
@@ -1540,111 +1625,259 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
             "tp6-switched": "config/examples/nodes-switched6.json",
             "tp7-switched": "config/examples/nodes-switched7.json",
             "tp8-switched": "config/examples/nodes-switched8.json",
+            "pp2-tp2-ring": "config/examples/nodes-pp2-tp2.json",
+            "pp2-tp2-switched": "config/examples/nodes-switched.json",
+            "pp2-tp3-switched": "config/examples/nodes-switched6.json",
+            "pp2-tp4-switched": "config/examples/nodes-switched8.json",
         }
         return spark.read_json(example_by_shape[shape])
 
-    def test_canonical_production_and_candidate_profiles_pass_cleanly(self) -> None:
+    def test_canonical_production_profiles_and_dev_overlays_pass_cleanly(self) -> None:
         prod_lock = spark.read_json("upstreams.lock.json")
         for shape in (
             "tp4-ring", "tp4-switched", "tp3-triangle", "tp3-switched",
             "tp3-triangle-4k", "tp5-switched", "tp6-switched", "tp7-switched", "tp8-switched",
+            "pp2-tp2-ring", "pp2-tp2-switched", "pp2-tp3-switched", "pp2-tp4-switched",
         ):
             with self.subTest(config="production", shape=shape):
                 cluster = spark.read_cluster("config/cluster.json", shape)
-                self.assertEqual(spark.qualified_recipe_problems(cluster, self._nodes(shape), prod_lock), [])
+                nodes = self._nodes(shape)
+                self.assertEqual(spark.qualified_recipe_problems(cluster, nodes, prod_lock), [])
+                dev = spark.cluster_recipe.overlay(
+                    {"extends": {}, "set": {"environment": {"VLLM_SERVER_DEV_MODE": "1"}}},
+                    cluster,
+                )
+                self.assertEqual(spark.qualified_recipe_problems(dev, nodes, prod_lock), [])
 
-        c55_lock = spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/upstreams.lock.json")
-        stem_to_shape = {"tp4": "tp4-ring", "tp3": "tp3-triangle"}
-        for base in (
-            "experiments/2026-10-26-spark-ds41f-candidate/candidate-55",
-            "experiments/2026-11-14-c58-prefill-10k",
-            "experiments/2026-11-15-c59-prefill",
-        ):
-            for stem in ("tp4", "tp4-switched", "tp3", "tp3-switched", "tp5-switched"):
-                with self.subTest(base=base, stem=stem):
-                    cluster = spark.read_cluster(f"{base}/{stem}.json")
-                    dev = spark.read_cluster(f"{base}/{stem}-dev.json")
-                    nodes = self._nodes(stem_to_shape.get(stem, stem))
-                    self.assertEqual(spark.qualified_recipe_problems(cluster, nodes, c55_lock), [])
-                    self.assertEqual(spark.qualified_recipe_problems(dev, nodes, c55_lock), [])
-                    if base != "experiments/2026-10-26-spark-ds41f-candidate/candidate-55":
-                        # Without site nodes-switched*.local.json, validate topology/recipe checks via example nodes.
-                        dev["distributed"]["master_addr"] = nodes["nodes"][0]["management_ip"]
-                        with unittest.mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
-                            findings = spark.local_doctor(dev, nodes, c55_lock)
-                        self.assertEqual(findings, [])
+        # A site without the GLP file serves stock names without config-drift warnings.
+        for shape in ("tp4-ring", "tp3-triangle"):
+            with self.subTest(config="production without optional steering file", shape=shape):
+                cluster = spark.cluster_recipe.without_glp(spark.read_cluster("config/cluster.json", shape))
+                self.assertEqual(spark.qualified_recipe_problems(cluster, self._nodes(shape), prod_lock), [])
 
     def test_unset_or_wrong_l2_prefetch_budgets_warn_without_15_12_12_overlay(self) -> None:
         import copy
 
-        c55_lock = spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/upstreams.lock.json")
-        base_tp4 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/tp4.json")
+        prod_lock = spark.read_json("releases/spark-ds41f-1209/upstreams.lock.json")
+        base_tp4 = spark.read_cluster("releases/spark-ds41f-1209/cluster.json", "tp4-ring")
+        for k, v in (("VLLM_DS41_L2_PREFETCH_WO_MB", "15"),
+                     ("VLLM_DS41_L2_PREFETCH_FFN_MB", "12"),
+                     ("VLLM_DS41_L2_PREFETCH_NEXT_MB", "12")):
+            base_tp4["environment"][k] = v
         nodes = self._nodes("tp4-ring")
 
-        unset_tp4 = copy.deepcopy(base_tp4)
-        for key in ("VLLM_DS41_L2_PREFETCH_WO_MB", "VLLM_DS41_L2_PREFETCH_FFN_MB", "VLLM_DS41_L2_PREFETCH_NEXT_MB"):
-            unset_tp4["environment"].pop(key)
-        warnings = spark.qualified_recipe_problems(unset_tp4, nodes, c55_lock)
-        self.assertEqual(len(warnings), 3)
-        self.assertTrue(all(isinstance(w, spark.Warn) for w in warnings))
-        self.assertTrue(any("VLLM_DS41_L2_PREFETCH_WO_MB is unset" in w for w in warnings))
+        def legacy_patches(_upstreams: dict, repo: str) -> list[str]:
+            return ["0781-l2pf.patch"] if repo == "vllm" else []
 
-        stale_tp4 = copy.deepcopy(base_tp4)
-        stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_WO_MB"] = "20"
-        stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_FFN_MB"] = "16"
-        stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_NEXT_MB"] = "20"
-        warnings = spark.qualified_recipe_problems(stale_tp4, nodes, c55_lock)
-        self.assertEqual(len(warnings), 3)
-        self.assertTrue(any("VLLM_DS41_L2_PREFETCH_WO_MB='20', expected qualified '15'" in w for w in warnings))
+        with unittest.mock.patch.object(spark, "_series_patch_names", side_effect=legacy_patches):
+            unset_tp4 = copy.deepcopy(base_tp4)
+            for key in ("VLLM_DS41_L2_PREFETCH_WO_MB", "VLLM_DS41_L2_PREFETCH_FFN_MB", "VLLM_DS41_L2_PREFETCH_NEXT_MB"):
+                unset_tp4["environment"].pop(key, None)
+            warnings = spark.qualified_recipe_problems(unset_tp4, nodes, prod_lock)
+            self.assertEqual(len(warnings), 3)
+            self.assertTrue(all(isinstance(w, spark.Warn) for w in warnings))
+            self.assertTrue(any("VLLM_DS41_L2_PREFETCH_WO_MB is unset" in w for w in warnings))
 
-        # C58/C59 mount l2_prefetch.py with 15/12/12 defaults, so unsetting the env vars is clean.
-        overlaid = spark.read_cluster("experiments/2026-11-14-c58-prefill-10k/tp4.json")
-        for key in ("VLLM_DS41_L2_PREFETCH_WO_MB", "VLLM_DS41_L2_PREFETCH_FFN_MB", "VLLM_DS41_L2_PREFETCH_NEXT_MB"):
-            overlaid["environment"].pop(key)
-        self.assertEqual(spark.qualified_recipe_problems(overlaid, nodes, c55_lock), [])
+            stale_tp4 = copy.deepcopy(base_tp4)
+            stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_WO_MB"] = "20"
+            stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_FFN_MB"] = "16"
+            stale_tp4["environment"]["VLLM_DS41_L2_PREFETCH_NEXT_MB"] = "20"
+            warnings = spark.qualified_recipe_problems(stale_tp4, nodes, prod_lock)
+            self.assertEqual(len(warnings), 3)
+            self.assertTrue(any("VLLM_DS41_L2_PREFETCH_WO_MB='20', expected qualified '15'" in w for w in warnings))
+
+            with unittest.mock.patch.object(spark, "_overlay_has_sane_l2_defaults", return_value=True):
+                self.assertEqual(spark.qualified_recipe_problems(unset_tp4, nodes, prod_lock), [])
 
     def test_missing_or_wrong_wo_bands_and_roce_cutoff_warn(self) -> None:
         import copy
 
-        c55_lock = spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/upstreams.lock.json")
-        noband = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/tp4-noband.json")
-        warnings = spark.qualified_recipe_problems(noband, self._nodes("tp4-ring"), c55_lock)
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("VLLM_DS41_L2_PREFETCH_WO_BANDS=None, expected qualified '17-32=10'", warnings[0])
+        prod_lock = spark.read_json("releases/spark-ds41f-1209/upstreams.lock.json")
 
-        tp3 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/tp3-switched.json")
-        wrong_tp3 = copy.deepcopy(tp3)
-        wrong_tp3["environment"]["VLLM_DS41_L2_PREFETCH_WO_BANDS"] = "17-32=10"
-        wrong_tp3["environment"].pop("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES")
-        warnings = spark.qualified_recipe_problems(wrong_tp3, self._nodes("tp3-switched"), c55_lock)
-        self.assertEqual(len(warnings), 2)
-        self.assertTrue(any("WO_BANDS='17-32=10', expected qualified '17-32=12'" in w for w in warnings))
-        self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=None, expected qualified '4194304'" in w for w in warnings))
+        def legacy_patches(_upstreams: dict, repo: str) -> list[str]:
+            return ["0806-wo-bands.patch"] if repo == "vllm" else (["0002-roce-cutoff.patch"] if repo == "sparknet" else [])
 
-        tp4 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/tp4.json")
-        wrong_tp4 = copy.deepcopy(tp4)
-        wrong_tp4["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = "4194304"
-        wrong_tp4["serve_args"] = wrong_tp4["serve_args"] + ["--disable-log-requests"]
-        warnings = spark.qualified_recipe_problems(wrong_tp4, self._nodes("tp4-ring"), c55_lock)
-        self.assertEqual(len(warnings), 2)
-        self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '2097152'" in w for w in warnings))
-        self.assertTrue(any("serve_args differ from qualified profile" in w for w in warnings))
+        with unittest.mock.patch.object(spark, "_series_patch_names", side_effect=legacy_patches):
+            noband = spark.read_cluster("releases/spark-ds41f-1209/cluster.json", "tp4-ring")
+            noband["environment"].pop("VLLM_DS41_L2_PREFETCH_WO_BANDS", None)
+            warnings = spark.qualified_recipe_problems(noband, self._nodes("tp4-ring"), prod_lock)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("VLLM_DS41_L2_PREFETCH_WO_BANDS=None, expected qualified '17-32=10'", warnings[0])
+
+            wrong_tp3 = spark.read_cluster("releases/spark-ds41f-1209/cluster.json", "tp3-switched")
+            wrong_tp3["environment"]["VLLM_DS41_L2_PREFETCH_WO_BANDS"] = "17-32=10"
+            wrong_tp3["environment"].pop("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES", None)
+            warnings = spark.qualified_recipe_problems(wrong_tp3, self._nodes("tp3-switched"), prod_lock)
+            self.assertEqual(len(warnings), 2)
+            self.assertTrue(any("WO_BANDS='17-32=10', expected qualified '17-32=12'" in w for w in warnings))
+            self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=None, expected qualified '4194304'" in w for w in warnings))
+
+            cur_lock = spark.read_json("upstreams.lock.json")
+            wrong_tp4 = copy.deepcopy(spark.read_cluster("config/cluster.json", "tp4-ring"))
+            wrong_tp4["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = "4194304"
+            wrong_tp4["serve_args"] = wrong_tp4["serve_args"] + ["--disable-log-requests"]
+            warnings = spark.qualified_recipe_problems(wrong_tp4, self._nodes("tp4-ring"), cur_lock)
+            self.assertEqual(len(warnings), 2)
+            self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '2097152'" in w for w in warnings))
+            self.assertTrue(any("serve_args differ from qualified profile" in w for w in warnings))
 
     def test_profiler_arm_is_not_serve_args_drift(self) -> None:
         import copy
 
-        c55_lock = spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/upstreams.lock.json")
-        tp4 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-55/tp4.json")
+        prod_lock = spark.read_json("upstreams.lock.json")
+        tp4 = spark.read_cluster("config/cluster.json", "tp4-ring")
         nodes = self._nodes("tp4-ring")
-        self.assertEqual(spark.qualified_recipe_problems(tp4, nodes, c55_lock), [])
+        self.assertEqual(spark.qualified_recipe_problems(tp4, nodes, prod_lock), [])
         profiled = copy.deepcopy(tp4)
         profiled["serve_args"] = profiled["serve_args"] + ["--profiler-config", '{"profiler": "torch"}']
-        self.assertEqual(spark.qualified_recipe_problems(profiled, nodes, c55_lock), [])
+        self.assertEqual(spark.qualified_recipe_problems(profiled, nodes, prod_lock), [])
         # Another argument beside it is still drift.
         profiled["serve_args"] = profiled["serve_args"] + ["--disable-log-requests"]
-        warnings = spark.qualified_recipe_problems(profiled, nodes, c55_lock)
+        warnings = spark.qualified_recipe_problems(profiled, nodes, prod_lock)
         self.assertEqual(len(warnings), 1)
         self.assertIn("serve_args differ from qualified profile", warnings[0])
+
+    def test_typed_l2_prefetch_and_display_carveout_weights_checks(self) -> None:
+        import copy
+
+        c82_lock = spark.read_json("experiments/2026-10-26-spark-ds41f-candidate/candidate-82/upstreams.lock.json")
+        tp4 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-82/tp4.json")
+        tp3 = spark.read_cluster("experiments/2026-10-26-spark-ds41f-candidate/candidate-82/tp3.json")
+        self.assertFalse(spark.carveout_weights_enabled(tp4))
+        self.assertTrue(spark.carveout_weights_enabled(tp3))
+
+        self.assertEqual(spark.qualified_recipe_problems(tp4, self._nodes("tp4-ring"), c82_lock), [])
+        self.assertEqual(spark.qualified_recipe_problems(tp3, self._nodes("tp3-triangle"), c82_lock), [])
+
+        # Site CED override updates --additional-config without causing qualified config drift.
+        sited_tp4 = spark.cluster_recipe.with_site_settings(
+            tp4, {"ced": {"replay_window": 256, "prefix_extend": True}}
+        )
+        self.assertEqual(spark.qualified_recipe_problems(sited_tp4, self._nodes("tp4-ring"), c82_lock), [])
+
+        bad_l2 = spark.cluster_recipe.overlay(
+            {"extends": {}, "set": {"l2_prefetch": {"wo_mb": 20, "wo_bands": "17-32=12"}}},
+            tp4,
+        )
+        warnings = spark.qualified_recipe_problems(bad_l2, self._nodes("tp4-ring"), c82_lock)
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("l2_prefetch.wo_mb=20, expected qualified 15" in w for w in warnings))
+        self.assertTrue(any("l2_prefetch.wo_bands='17-32=12', expected qualified '17-32=10'" in w for w in warnings))
+
+        bad_host = copy.deepcopy(tp4)
+        bad_host["host"]["display_carveout_weights"] = "0"
+        bad_host["host"]["roce_aux_efficiency_cores"] = "1"
+        bad_host["distributed"]["master_addr"] = self._nodes("tp4-ring")["nodes"][0]["management_ip"]
+        with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
+            problems = spark.local_doctor(bad_host, self._nodes("tp4-ring"), c82_lock)
+        self.assertIn("host.display_carveout_weights must be a boolean", problems)
+        self.assertIn("host.roce_aux_efficiency_cores must be a boolean", problems)
+
+        # Ring profiles that omit VLLM_ENABLE_PCIE_ALLREDUCE (vLLM default 0) pass local_doctor,
+        # while an explicit non-zero override is still rejected.
+        ring_tp4 = copy.deepcopy(tp4)
+        ring_tp4["distributed"]["master_addr"] = self._nodes("tp4-ring")["nodes"][0]["management_ip"]
+        with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
+            ring_errors = [p for p in spark.local_doctor(ring_tp4, self._nodes("tp4-ring"), c82_lock) if not isinstance(p, spark.Warn)]
+        self.assertEqual(ring_errors, [])
+        ring_tp4["environment"]["VLLM_ENABLE_PCIE_ALLREDUCE"] = "1"
+        with mock.patch.object(spark, "tracked_secret_problems", return_value=[]):
+            bad_pcie = spark.local_doctor(ring_tp4, self._nodes("tp4-ring"), c82_lock)
+        self.assertIn("oneshot-ring4 requires VLLM_ENABLE_PCIE_ALLREDUCE=0", bad_pcie)
+
+
+class ArtifactDownloadTest(unittest.TestCase):
+    def test_download_pinned_artifacts(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        base_stock = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        downloaded: list[tuple[str, list[str]]] = []
+        state = {"model_ok": False, "glp_ok": False}
+
+        def fake_model_probs(_c, _n, node):
+            return [] if state["model_ok"] else [f"{node['name']}: the model snapshot is missing: /m"]
+
+        def fake_glp_probs(_c, _n, node):
+            return [] if state["glp_ok"] else [f"{node['name']}: GLP steering file is missing"]
+
+        def fake_ssh(_nodes, _node, *cmd):
+            if cmd[:2] == ("test", "-f"):
+                return subprocess.CompletedProcess(cmd, 0 if state["glp_ok"] else 1, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_dl(_c, _n, node, hf_args, *, min_free_gib, label):
+            downloaded.append((node["name"], list(hf_args)))
+            joined = " ".join(hf_args)
+            if "GLP-27" in joined:
+                state["glp_ok"] = True
+            elif "DeepSeek-V4.1-Flash-" in joined:
+                state["model_ok"] = True
+            return None
+
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", side_effect=fake_model_probs),
+            mock.patch.object(spark, "node_glp_problems", side_effect=fake_glp_probs),
+            mock.patch.object(spark, "run_ssh", side_effect=fake_ssh),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+        ):
+            problems = spark.download_pinned_artifacts(base_glp, single_node)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(downloaded), 2)
+        self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1017", downloaded[0][1])
+        self.assertIn("msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5", downloaded[1][1])
+
+        # Without a ``glp`` block (config/cluster.json), only the configured 1214 snapshot is downloaded/verified.
+        self.assertNotIn("glp", base_stock)
+        downloaded.clear()
+        state["model_ok"] = False
+        state["glp_ok"] = False
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", side_effect=fake_model_probs),
+            mock.patch.object(spark, "node_glp_problems", side_effect=fake_glp_probs),
+            mock.patch.object(spark, "run_ssh", side_effect=fake_ssh),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+        ):
+            problems = spark.download_pinned_artifacts(base_stock, single_node)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(downloaded), 1)
+        self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", downloaded[0][1])
+
+    def test_run_node_hf_download_container_fallback_sets_hf_entrypoint(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        cluster = {"container": {"image": "spark-ds41f:candidate-82"}, "host": {"home": "/home/swank"}}
+        nodes = {"ssh_user": "swank", "nodes": [{"name": "dgx2", "rank": 1}]}
+        captured_scripts: list[str] = []
+
+        def fake_remote_shell(_nodes, _node, script):
+            captured_scripts.append(script)
+            return subprocess.CompletedProcess(["ssh"], 0, "", "")
+
+        with (
+            mock.patch.object(spark, "_node_free_gib", return_value=500.0),
+            mock.patch.object(spark, "remote_shell", side_effect=fake_remote_shell),
+        ):
+            err = spark._run_node_hf_download(
+                cluster,
+                nodes,
+                nodes["nodes"][0],
+                ["hf", "download", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "--revision", "deadbeef"],
+                min_free_gib=220.0,
+                label="model (v41-flash-1214)",
+            )
+        self.assertIsNone(err)
+        self.assertEqual(len(captured_scripts), 1)
+        self.assertIn(
+            "--entrypoint hf spark-ds41f:candidate-82 download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision deadbeef",
+            captured_scripts[0],
+        )
+        self.assertNotIn("spark-ds41f:candidate-82 hf download", captured_scripts[0])
 
 
 if __name__ == "__main__":

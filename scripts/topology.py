@@ -12,9 +12,8 @@ This module adds what serving needs on top: the vLLM settings, the node count
 the kernels support, and the parallelism the transport allows.
 
 A configuration names its transport in ``fabric.transport``. Configurations
-recorded without one ran B12X's RoCEnante direct-peer collectives
-(``rocenante-direct``), retired with RoCEnante's ring4 and mesh4 transports;
-doctor refuses them.
+recorded without ``fabric.transport`` ran retired legacy direct-peer collectives
+(``rocenante-direct``), retired alongside ring4 and mesh4; doctor refuses them.
 """
 
 from __future__ import annotations
@@ -296,7 +295,8 @@ def _pp2_ring4_problems(cluster: dict, nodes: dict) -> list[str]:
     if hasattr(sparknet.render, "base_problems"):
         errors.extend(sparknet.render.base_problems(check_settings))
     for key, value in {**sparknet.render.RING_ENV, **VLLM_RING_ENV}.items():
-        if str(settings.get(key)) != value:
+        actual = settings.get(key, "0") if key == "VLLM_ENABLE_PCIE_ALLREDUCE" else settings.get(key)
+        if str(actual) != value:
             errors.append(f"{PP2_RING4} requires {key}={value}")
     for key in (*sparknet.render.FORBIDDEN_RING_KEYS, "NCCL_SWITCHLESS_BIDIRECTIONAL"):
         if key in settings:
@@ -437,8 +437,8 @@ def problems(cluster: dict, nodes: dict) -> list[str]:
         errors.append(f"deployment requires 2, 3 or 4 nodes, got {count}")
     settings = cluster.get("environment", {})
     if mode is None:
-        errors.append("fabric.transport is required; a configuration without one ran B12X's "
-                      "rocenante-direct, which is retired (docs/switchless-topology.md)")
+        errors.append("fabric.transport is required; configurations without fabric.transport "
+                      "use retired rocenante-direct (docs/switchless-topology.md)")
     elif mode not in TRANSPORTS:
         errors.append(f"unknown fabric transport {mode!r}")
     elif mode == LOCAL:
@@ -537,7 +537,8 @@ def problems(cluster: dict, nodes: dict) -> list[str]:
         errors.append("--speculative-config must be a JSON object")
     if neighbour_ring(mode):
         for key, value in VLLM_RING_ENV.items():
-            if str(settings.get(key)) != value:
+            actual = settings.get(key, "0") if key == "VLLM_ENABLE_PCIE_ALLREDUCE" else settings.get(key)
+            if str(actual) != value:
                 errors.append(f"{mode} requires {key}={value}")
         disabled = "--disable-custom-all-reduce" in cluster.get("serve_args", [])
         if mode == "nccl-ring" and not disabled:

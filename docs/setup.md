@@ -16,11 +16,12 @@ shape on one image; a shape changes only its cabling and its memory sizing.
 
 | Sparks | Cabling | Shape | Context | Sequences | KV per rank | Kernel | Memory saver |
 | --- | --- | --- | ---: | ---: | ---: | --- | --- |
-| 1 | none | `tp1` | 262,144 | 4 | 8 GiB | 64 KiB | required |
-| 2 | one cable | `tp2-direct` | 262,144 | 4 | 8 GiB | 64 KiB | required |
+| 1 | none | `tp1` | 262,144 | 4 | 3.0 GiB | 64 KiB | required |
+| 2 | one cable | `tp2-direct` | 262,144 | 4 | 3.0 GiB | 64 KiB | required |
 | 3 | triangle | `tp3-triangle-4k` | 262,144 | 8 | 2.2 GiB | stock 4 KiB | not needed |
-| 3 | triangle | `tp3-triangle` | 1,048,576 | 8 | 4.91 GiB | 64 KiB | required |
+| 3 | triangle | `tp3-triangle` | 1,048,576 | 16 | 4.91 GiB | 64 KiB | required |
 | 4 | ring | `tp4-ring` | 1,048,576 | 32 | 16.5 GiB | 64 KiB | required |
+| 4 | ring (PP=2, TP=2) | `pp2-tp2-ring` | 1,048,576 | 32 | 24.0 GiB | 64 KiB | required |
 
 A shape is qualified for the recipe's image when the recipe names its release
 benchmark (`benchmark_reference`); `cluster start` refuses an unqualified one
@@ -37,12 +38,15 @@ and was started with `--unqualified-shape`
 qualified recipe is unchanged: `tp4-ring` requires the 64 KiB kernel and the
 memory saver.
 
-**One or two Sparks** (`tp1`, `tp2-direct`, `tp2-switched`) load routed experts
-from NVMe into GPU-accessible slots on demand, through an `io_uring` cache under
-the checkout's `cache/ds41_expert_slots`. That is what lets the model fit, and it
-is why these shapes are slow: one stream decodes at about 4 tok/s on one Spark
-and 18 tok/s on two, and four streams together reach about 11 and 53 tok/s
-(prose, each shape's release benchmark in
+**One or two Sparks** (`tp1`, `tp2-direct`, `tp2-switched`) load cold routed experts
+from NVMe into a unified `GlobalExpertSlotPool` (`5,120` target slots + `96` graphed
+DSpark slots on `tp1`; `10,120` / `9,600` target slots per rank + resident DSpark
+experts on `tp2-direct` / `tp2-switched`) on demand, through a zero-copy `io_uring`
+cache under the checkout's `cache/ds41_expert_slots`. That is what lets the native
+weights fit on one or two nodes (`--memory=118g`, `3.0 GiB` KV/rank): one prose stream
+decodes at about `13.5 tok/s` on one Spark and `38.8 tok/s` on two (`33.7` switched),
+and four streams together reach about `50 tok/s` (`52.7` code) on one Spark and
+`127 tok/s` (`145` code; `115` / `132` switched) on two (each shape's release benchmark in
 [manifests/benchmarks](../manifests/benchmarks/)). They serve 262,144 tokens of
 context and four sequences.
 
@@ -74,12 +78,12 @@ Each node needs:
 | --- | --- | --- | --- | --- |
 | [Host recovery policy](#host-recovery-policy) (watchdog, SSH/Tailscale protection, text console) | recommended | recommended | `scripts/host-recovery check`, `doctor --live` | [remove the drop-ins](#revert-the-host-baseline) |
 | [Headless boot](#headless-boot-the-trade-off) (no desktop, idle services off) | required by `doctor --live` | same | `doctor --live` | `sudo systemctl set-default graphical.target`, re-enable the services |
-| [Kernel mode setting](#kernel-mode-setting) (`nvidia-drm modeset=Y`) | required (TP3); recommended (TP4) | required (TP3); recommended (TP4) | `doctor --live` | reinstall `nvidia-drm-options-modeset0` |
+| [Kernel mode setting](#kernel-mode-setting) (`nvidia-drm modeset=Y`) | required only for a legacy pre-1120 profile; recommended otherwise | same | `doctor --live` | reinstall `nvidia-drm-options-modeset0` |
 | [`vm.watermark_boost_factor=0`](#memory-accounting) | recommended | recommended | — | delete the sysctl file |
 | [NVMe interrupt coalescing off](#nvme-interrupt-coalescing) | optional | optional | `doctor --live` (warn) | unmask the service |
 | [NVMe sleeps only when idle](#nvme-power-states-apst) (APST timeouts 2 s / 60 s) | recommended | recommended | `doctor --live` (warn) | delete the modprobe file |
 | [UEFI boot order](#boot-order) | optional | optional | `doctor --live` (warn) | `efibootmgr --bootorder` |
-| [Fan-floor control](#fan-floor-control) | recommended | recommended | `doctor --live` (warn until installed) | its [uninstall guide](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.4/docs/maintenance.md#uninstall) |
+| [Fan-floor control](#fan-floor-control) | recommended | recommended | `doctor --live` (warn until installed) | its [uninstall guide](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.5/docs/maintenance.md#uninstall) |
 | [64 KiB kernel, swap and memory policy](#2-kernel-64-kib-profiles) | — | required | `doctor --live`, launch | [boot the 4 KiB kernel](#revert-the-64-kib-kernel) |
 | [Memory saver](#2-kernel-64-kib-profiles) (signed DKMS UVM module) | — | required | `doctor --live`, launch | its [removal guide](https://github.com/christopherowen/dgx-spark-memory-saver/blob/main/docs/dkms.md#remove-and-restore-stock-uvm) |
 | [ConnectX-7 addressing](#3-fabric-cabling-and-addressing) (netplan) | required | required | `doctor --live`, launch | remove `40-cx7.yaml` |
@@ -249,14 +253,27 @@ the `sudo efibootmgr --bootorder …` that puts Ubuntu first.
 ### Fan-floor control
 
 [dgx-spark-fan-control](https://github.com/christopherowen/dgx-spark-fan-control)
-(version 0.1.4, which `doctor --live` checks) adds a fan floor the EC enforces on top of NVIDIA's curve
-([installation](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.4/docs/installation.md)). Serving does not use
+(version 0.1.5, which `doctor --live` checks) adds a fan floor the EC enforces on top of NVIDIA's curve
+([installation](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.5/docs/installation.md)). Serving does not use
 it; `doctor --live` warns until it is installed and does not fail the command.
 `bin/spark bench` and kernel-lab jobs use it to cool every node below 55 °C
 before measuring; without it they wait for the nodes to cool on NVIDIA's
 curve. With Secure Boot, its installation creates and enrolls a MOK signing
 key, and the memory saver's install script in [stage 2](#2-kernel-64-kib-profiles)
 signs with the same key.
+
+The driver binds only where a unit's firmware answers as the one it was
+validated on. Where it does not, `scripts/install-fan-control` builds and loads
+the module, prints the driver's lines from the kernel log (it logs as
+`dgx-ec-fan-control`, with hyphens), unloads the module again and names what an
+earlier install left on the node. `doctor --live` reports a module that is loaded
+without its fan device as a refused unit, not as a missing install. A site that
+runs without fan control says so in `config/site.json`, and `doctor --live` and
+the bench stop asking for it:
+
+```json
+{"shape": "tp4-ring", "set": {"host": {"fan_control": false}}}
+```
 
 Install its `dgx-fan-control.service` as well; `doctor --live` warns until it
 is installed. `bin/spark bench` starts the
@@ -268,7 +285,7 @@ a warning) and measures on NVIDIA's curve, so its numbers are not comparable
 with a reference that ran the performance curve. Whether it also runs while serving is your choice. The curve raises the fan floor from 50 °C, well before
 NVIDIA's curve, so nodes run cooler and louder under load; serving does not
 need it. Pick either
-[startup mode](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.4/docs/installation.md#5-choose-your-startup-mode),
+[startup mode](https://github.com/christopherowen/dgx-spark-fan-control/blob/v0.1.5/docs/installation.md#5-choose-your-startup-mode),
 the same on every node.
 
 ### Check
@@ -297,6 +314,23 @@ reboot:
 ## 2. Kernel (64 KiB profiles)
 
 Skip this stage for the `tp3-triangle-4k` shape.
+
+Two things about the kernel, for every shape:
+
+- **Every node runs the same kernel.** This is the rule that matters most.
+  `cluster start` and `doctor --live` refuse nodes that differ in kernel release
+  or page size, whatever they run.
+- **`7.0.0-1019` is the kernel this recipe is qualified on, not the only one that
+  works.** A newer kernel is unqualified here, not known bad: the check for it is
+  a warning. Units that ship on a later kernel (`7.0.0-1025`, for example) can
+  install the pinned packages beside it; they are in `apt`, and installing them
+  removes nothing. The 64 KiB shapes also need the 64 KiB flavour and a memory
+  saver built for the kernel they boot.
+
+Under Secure Boot, the signed modules of this stage and of
+[fan control](#fan-floor-control) need a signing key enrolled once per node, at
+a firmware screen during a reboot: plan for a keyboard and display, or a KVM, at
+each node that one time.
 
 The 64 KiB profiles run Ubuntu's `7.0.0-1019-nvidia-64k` kernel with NVIDIA
 580.178.04 and the memory saver, a patched, signed `nvidia-uvm` DKMS module
@@ -411,7 +445,10 @@ so every node needs `lldpd` running (`sudo apt install lldpd`); without it
 discovery reports every port as unresolved and writes no node map. Nothing that
 serves uses LLDP: a site that addresses its cables another way (by hand, or with
 NVIDIA Sync) writes the node map itself in [stage 4](#4-site-configuration), and
-`bin/spark doctor --live` then only warns that lldpd is missing. Discovery changes
+`bin/spark doctor --live` then only warns that lldpd is missing. NVIDIA Sync's
+Cluster Assistant is a supported way to do this stage: set MTU 9000 in the
+netplan it generates, and keep the `cluster_details.yaml` it saves, which
+[stage 4](#4-site-configuration) turns into the node map. Discovery changes
 nothing on a host:
 
 ```sh
@@ -439,10 +476,11 @@ launch preflight check both.
 The index can move. The kernel files a re-added address in the next free slot,
 and a slot that running RDMA resources still reference is not free: when a node
 reboots under its neighbours' ranks, their ports facing it come back with the GID
-at index 4 and index 3 empty. NCCL with `NCCL_IB_GID_INDEX` unset and sparknet
-0.5.0 find the GID by address (sparknet in each HCA's cable subnet, which
-`roce_subnets` gives it), so a configuration that pins no slot starts again as
-it is. A configuration that pins one needs the slot back: stop the cluster, then
+at index 4 and index 3 empty. NCCL with `NCCL_IB_GID_INDEX` unset, and sparknet
+0.5.0 and later, find the GID by address (sparknet in each HCA's cable
+subnet, which `roce_subnets` gives it), so a configuration that pins no slot
+starts again as it is. A configuration that pins one needs the slot back:
+stop the cluster, then
 `sudo nmcli connection up <connection>` for each moved port.
 
 Revert: remove (or restore) the netplan file and `sudo netplan apply`.
@@ -460,17 +498,38 @@ Two files describe your site and stay out of git:
   `config/nodes-direct2.local.json` for two cabled directly (start from
   [config/examples/nodes-direct2.json](../config/examples/nodes-direct2.json)),
   `config/nodes-ring4.local.json` for the TP4 ring profile (start from
-  [config/examples/nodes-ring4.json](../config/examples/nodes-ring4.json)), or
-  `config/nodes-switched.local.json` for a switched four-node deployment (start from
+  [config/examples/nodes-ring4.json](../config/examples/nodes-ring4.json)),
+  `config/nodes-pp2-tp2.local.json` for the four-node `pp2-tp2-ring` pipeline
+  profile (start from [config/examples/nodes-pp2-tp2.json](../config/examples/nodes-pp2-tp2.json)),
+  or `config/nodes-switched*.local.json` for switched deployments (start from
   [config/examples/nodes-switched.json](../config/examples/nodes-switched.json) and see
   [switched-fabric.md](switched-fabric.md)). For offline checks on a fresh clone before writing host maps, `./scripts/example_site.py` initializes git-ignored example maps for every shape.
   It names each node (`name`, which is used both as the SSH target and in status
   messages and must resolve via `~/.ssh/config` or DNS/hosts; if an earlier node
   map set `ssh_host`, either rename nodes to their SSH targets or add SSH
   aliases, because `name` is now the SSH target),
-  its rank (the head is rank 0), management IP, `ssh_user`, and `roce_peer_hcas`:
-  for each peer rank, the local RoCE devices cabled to it (`rdma link` shows them).
-  `sparknet topology discover` writes it. An optional `transfer_host` field per
+  its rank (the head is rank 0), management IP, `ssh_user`, `roce_peer_hcas` (for
+  each peer rank, the local RoCE devices cabled to it; `rdma link` shows them), and
+  `roce_subnets` (each local RoCE device's `/24` cable subnet, which NCCL and
+  sparknet use to select each HCA's IPv4 RoCEv2 GID by address; do not set
+  `roce_gid_index`).
+  `sparknet topology discover` writes it. A site set up with NVIDIA Sync
+  converts the Cluster Assistant's file instead; Sync does not record the
+  management addresses, so name one per device:
+
+  ```sh
+  scripts/sync_node_map.py cluster_details.yaml --out config/nodes.json \
+      --management-ip Spark-1=<ip> --management-ip Spark-2=<ip> --management-ip Spark-3=<ip> \
+      --hostname Spark-1=<name> --hostname Spark-2=<name> --hostname Spark-3=<name>
+  ```
+
+  `--hostname` gives each node the name it already has on the management
+  network (`hostname` on the node, `spark-a1b2` on a stock unit) in place of
+  Sync's alias. Sync's aliases are `~/.ssh/config` entries that point at the
+  cable addresses, and a node has none for itself, so `doctor --live` cannot
+  reach a node by one. Without the option a node keeps its alias, and the
+  command says so. The first device is the head unless `--head` names another, and a four-node
+  ring is ranked round its cables. An optional `transfer_host` field per
   node overrides the host used only for bulk copies (image distribution and the
   lab's kernel bundles, inputs and profiler traces). Setting `transfer_host` to
   the node's name on a CX7 link cabled to the head (the `dgxN-internal` names in
@@ -482,16 +541,46 @@ Two files describe your site and stay out of git:
   `config/site.json`, which `cluster sync` copies to every node. Every command
   then resolves the recipe at that shape; `--shape NAME` overrides it. A site
   that names none gets the recipe's `default_shape`, `tp4-ring`.
-- **The recipe.** In `config/cluster.json`, set `distributed.master_addr` to the head's management IP,
-  `host.home` only if the nodes' home directory is not the node user's own (it is `$HOME`: on a node,
-  the shell's home directory; from a controller elsewhere, `/home/<ssh_user>` of the node map),
-  `deployment.path` if every node keeps this checkout somewhere other than
-  `{home}/projects/spark-ds41f`, `deployment.repository` if you use a fork (the launch checks every node's
-  `origin` against it), and the interface names in `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`,
-  `TP_SOCKET_IFNAME` (sparknet renders `NCCL_IB_HCA` from the node map). Keep `distributed.master_port` below
-  the head's ephemeral port range (`sysctl net.ipv4.ip_local_port_range`);
-  inside it, an outgoing connection can take the port and the head fails to
-  start.
+- **The recipe.** `config/cluster.json` needs no edit for a site cabled and
+  addressed as this guide describes. The head's address
+  (`distributed.master_addr`) comes from the node map's head node, and the home
+  directory (`host.home`) is `$HOME`: on a node, the shell's home directory; from a
+  controller elsewhere, `/home/<ssh_user>` of the node map.
+- **What differs at your site.** The values that name a site, not the engine, go
+  under `set` in the same git-ignored `config/site.json`, beside the shape:
+
+  ```json
+  {
+    "shape": "tp4-ring",
+    "set": {
+      "environment": {
+        "GLOO_SOCKET_IFNAME": "enP7s7",
+        "NCCL_SOCKET_IFNAME": "enP7s7",
+        "TP_SOCKET_IFNAME": "enP7s7"
+      }
+    }
+  }
+  ```
+
+  `set` may name `distributed.master_addr` (a head address other than the node
+  map's), `host.home` (a home directory that is not the node user's own),
+  `deployment.path` (a checkout somewhere other than
+  `{home}/projects/spark-ds41f`), `deployment.repository` and `deployment.branch`
+  (a fork; the launch checks every node's `origin` against it), the three
+  socket interface names above (the wired management interface, when yours is
+  not `enP7s7`), `environment.VLLM_DS41_CED_REPLAY_WINDOW` (bounded CED
+  prefill replay window, decimal integer string `>= 128`, default `"128"`), and
+  `host.fan_control` (`false` where the units run without
+  [fan control](#fan-floor-control)). Nothing else: any other change to the recipe changes what is
+  served, and is a commit ([below](#carrying-a-site-change-of-your-own)).
+  A node map entry that names `management_interface` sets the three socket
+  interfaces for that node itself, in place of the site value; `bin/spark doctor`
+  refuses a site value that differs from it, so change the interface in one place.
+  `bin/spark site shape NAME --apply` keeps `set`, and `cluster sync` copies the
+  file to every node, so no commit and no fork is needed for these. Keep
+  `distributed.master_port` below the head's ephemeral port range
+  (`sysctl net.ipv4.ip_local_port_range`); inside it, an outgoing connection can
+  take the port and the head fails to start.
 
 Node paths in a profile take two placeholders: `{home}` is `host.home`, and
 `{checkout}` is `deployment.path`, which itself names only `{home}`. The JIT
@@ -537,15 +626,16 @@ profile, so the change is visible in its report before the next start.
 
 `build image --apply`, `cluster sync --apply` and `cluster start --apply` refuse a
 checkout with uncommitted files on any node, and `cluster sync` deploys only a
-commit published on `origin`: every node runs a commit anyone can name. A change
-you keep for your site therefore lives on a branch of your own fork, not in the
-working tree:
+commit published on `origin`: every node runs a commit anyone can name. The
+[site settings](#4-site-configuration) of `config/site.json` are not such a
+change: they are git-ignored and need no commit. Any other change you keep for
+your site lives on a branch of your own fork, not in the working tree:
 
 1. Fork the repository, commit the change on a branch (for example `site`), and
    push it to the fork.
-2. In `config/cluster.json`, set `deployment.repository` to the fork's URL and
-   `deployment.branch` to that branch. Point every node's `origin` at the fork
-   (`git remote set-url origin <fork>`); the launch checks each against
+2. In `config/site.json`, set `deployment.repository` to the fork's URL and
+   `deployment.branch` to that branch under `set`. Point every node's `origin` at
+   the fork (`git remote set-url origin <fork>`); the launch checks each against
    `deployment.repository`.
 3. Deploy the branch's commit: `bin/spark --cluster-config <profile> cluster sync --apply`
    from the head's checkout on that branch.
@@ -560,49 +650,67 @@ the branch can drop it.
 
 ## 5. Model
 
-On every node, download the pinned revision of the recipe's model,
-DeepSeek-V4.1-Flash-1017 (476 GiB), into the Hugging Face cache the profile
-mounts:
+Every node needs the pinned revision of the recipe's model,
+DeepSeek-V4.1-Flash-1214 (476 GiB), in the Hugging Face cache the profile
+mounts. Download it once, on one node:
 
 ```sh
-hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --revision 1bae0e1088993b9b82de08f59de5be5a34e42170
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 8108c1f477ea07125394e8be834696f6f9b13cfe
 ```
 
-The profile (`models.v41-flash-1017` in [config/cluster.json](../config/cluster.json))
+Then copy it from that node to each of the others over the cluster's internal
+network, not from the Hub again. Use the peer's address on a ConnectX-7 link
+([stage 3](#3-fabric-cabling-and-addressing)); a single Spark has no peers and
+skips this:
+
+```sh
+rsync -a --mkpath --info=progress2 \
+  ~/.cache/huggingface/hub/blobs \
+  ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214 \
+  <peer-address>:.cache/huggingface/hub/
+```
+
+(Or use `bin/spark doctor --download` to fetch and verify the pinned snapshot directly.)
+
+`bin/spark doctor --live` and `cluster start` check the snapshot on every node:
+that the pinned revision is there, with its `config.json` and every weight shard
+its index lists, and no link to a file the cache lacks. The check reads names and
+sizes and hashes nothing, so a download cut short or an earlier revision shows
+here, with the `hf download` command, rather than at the first start.
+
+The profile (`models.v41-flash-1214` in [config/cluster.json](../config/cluster.json))
 mounts the whole hub cache, because recent `hf` versions link a repository's blobs
-into a shared store under `hub/blobs`. To copy the checkpoint between nodes, copy
-both `hub/blobs` and the repository's folder. The original checkpoint
-(`deepseek-ai/DeepSeek-V4.1-Flash`, revision
-`dba1be0a40aa45a94ad051997016db3960a90277`) still serves with `"model": "v41-flash"`;
-its config, tokenizer and tensor layout are the same, and every weight shard differs.
+into a shared store under `hub/blobs`. That is why the copy above takes both
+`hub/blobs` and the repository's folder. Earlier checkpoints
+(`v41-flash-1017` at `1bae0e1088993b9b82de08f59de5be5a34e42170`, or `v41-flash` at
+`dba1be0a40aa45a94ad051997016db3960a90277`) remain listed in `config/cluster.json`.
 
 ### GLP steering file
 
 A profile with a `glp` block also serves a steered variant of the model under a second
 name, `deepseek-v4.1-flash-weightless` (the
 [GLP dual-serving candidate](../experiments/2026-10-28-glp-dual-serving/README.md)).
-The block names the GLP file it steers with: a Hugging Face `repo`, its pinned
-`revision`, the `file` and its `sha256`. The recipe renders the second served name, vLLM's
-`WEIGHTLESS_STEER_PATH` and `WEIGHTLESS_STEER_MODEL`, and a read-only mount of the file
-from the node's hub cache; a profile does not set those itself. The file is optional: when
-a node lacks it, `cluster start` warns, leaves the block out on every rank and serves
-`deepseek-v4.1-flash` alone. To serve the steered name too, every node needs the file
-(785 KiB). The repository is gated. With the Hugging Face account whose token is on the node, accept
-its agreement once on the
-[repository page](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-39-L1-39-a0.75),
-then download the pinned revision on every node:
+The `spark-ds41f-1214` default recipe omits `glp` until a `1214` GLP vector is published
+and qualified (do not steer `1214` with a `1017` vector). When `glp` is configured on a
+compatible checkpoint (such as `releases/spark-ds41f-1209/cluster.json`), the block names
+a Hugging Face `repo`, its pinned `revision`, the `file` and its `sha256`, and the recipe
+renders the second served name, vLLM's `WEIGHTLESS_STEER_PATH` and `WEIGHTLESS_STEER_MODEL`,
+and a read-only mount of the file from the node's hub cache; a profile does not set those
+itself. The file is optional: when a node lacks it, `cluster start` warns, leaves the block
+out on every rank and serves `deepseek-v4.1-flash` alone. For `1017` (`spark-ds41f-1209`),
+every node needs the `GLP-27` file (544 KiB) from its public
+[repository page](https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5):
 
 ```sh
-hf download msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-39-L1-39-a0.75 \
-  glp.deepseek-v41-flash-1017-GLP-39-L1-39-a0.75.gguf \
-  --revision 2715ffd51f59899115853e1118db080536966c44
+hf download msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5 \
+  glp.deepseek-v41-flash-1017-GLP-27-L11-37-a3.5.gguf \
+  --revision 4d570926e9dd4fa7247d126072c34e249c89abd7
 ```
 
-The file is 803,392 bytes, sha256
-`9c66d47701e0ceb42c33906f2d3789c0f1f16b21e7d97185f20f7f3f09fbf5cf`. A node without a
-token can take a copy from another node instead: the snapshot path and the
-`hub/blobs` file it links to. `bin/spark doctor --live` and the launch preflight
+The file is 556,672 bytes, sha256
+`24e97d41a9a4f77adad78ff4cb888cb4e339eb62151dbf37a7fcd3ea30eb442e`. You can also copy
+the snapshot path and the `hub/blobs` file it links to from another node. `bin/spark doctor --live` and the launch preflight
 warn about a node whose file is missing and refuse one whose file differs, with this command, and run the
 image's own GLP reader on the head's copy, so a vector the image cannot read is
 refused before a boot ([doctor](doctor.md#glp-steering-file)).
@@ -616,13 +724,15 @@ bin/spark build prepare
 bin/spark --cluster-config config/cluster.json build image --apply
 ```
 
-`build prepare` fetches the pinned vLLM, NCCL, CUTLASS, TileLang, TileKernels
-and sparknet sources plus the hash-locked CUDA `13.5.37` and wheel inputs,
-applies the patch series, and checks every result against the recorded trees.
-`build image --apply` refuses to run next to a
+`build prepare` fetches the pinned canonical `vllm-project/vllm`, `NCCL`,
+`TileLang` (with its submodules) and `sparknet` sources, stages
+the in-repository `packages/spark_ds41` runtime package, applies each patch
+series, and checks every result against the recorded trees over the official
+ARM64 `cu135-nightly` base image digest (CUDA `13.5.79`, Python `3.14.10`,
+PyTorch `2.16`). `build image --apply` refuses to run next to a
 live service, sizes its compile jobs to available memory, never overwrites
 an existing tag, and runs a GPU import smoke test. The first build takes
-longer because it builds TileLang and TileKernels. More detail is in
+longer because it builds TileLang. More detail is in
 [docker/README.md](../docker/README.md).
 
 `cluster sync` (step 7) copies the image to the other nodes in your node map and checks that
@@ -646,8 +756,13 @@ Revert: `docker image rm "$image"` on each node.
 
 ## 7. First start
 
-The first start JIT-compiles kernels into `cache/spark-ds41f/jit/`, so it takes
-longer than later ones.
+The first start JIT-compiles every kernel into `cache/spark-ds41f/jit/`. Expect it
+to take up to 45 minutes on four nodes; a first install of the ring reported
+2,700 s. Later starts read the cache and are ready in about two minutes.
+`cluster start` prints a line every minute with the time so far and the head
+rank's latest log line, and gives up after `deployment.ready_timeout_seconds`
+(3,600). Leave it running: a second `cluster start` beside it is refused, because
+the first one's container is already there.
 
 From the head node, with a clean checkout of a published commit:
 
@@ -662,14 +777,20 @@ too. Every `--apply` needs the configuration named: there is no default for a
 command that changes the nodes.
 
 `cluster start` runs the [launch preflight](doctor.md#launch-preflight),
-arms a 5 GiB startup memory guard on every node, starts the ranks, waits for
-the API, then switches to the 3 GiB steady guard. If a guard trips, the
+arms a 5 GiB startup memory guard on every node (`3 GiB` on `tp1` and `tp2-*`),
+starts the ranks, waits for the API, then switches to the 3 GiB steady guard
+(`2 GiB` on `tp1` and `tp2-*`). If a guard trips, the
 launch rolls back and each rank's log is kept under
 `results/private/failed-starts/`.
 
 The API is OpenAI-compatible on the head node's port 8000, model
 `deepseek-v4.1-flash`. Reasoning is on by default; pass
 `"chat_template_kwargs": {"thinking": false}` to turn it off per request.
+
+A start that finds the profile's container on a node refuses and says which case
+it is: a running container (the engine is serving, or an earlier start is still
+compiling) or a stopped one left by an earlier start or stop. Pass `--replace` to
+`cluster start` to remove it and start again.
 
 Stop: `bin/spark --cluster-config <profile> cluster stop --apply`, with the
 profile the engine was started from (the plan names it). It stops the exact
@@ -692,7 +813,19 @@ node of the profile can be reached and none runs a serving container. Without
 
 ## 8. Verify
 
-From the head node, against the running, otherwise idle service:
+First, one request from the head node:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "deepseek-v4.1-flash",
+  "messages": [{"role": "user", "content": "Say hello in five words."}],
+  "max_tokens": 64,
+  "chat_template_kwargs": {"thinking": false}
+}'
+```
+
+A JSON reply with a `choices` entry means the cluster serves. Then measure it,
+from the head node, against the running, otherwise idle service:
 
 ```sh
 bin/spark bench
@@ -707,7 +840,60 @@ or a point is significantly slower than the reference (Welch 95% interval) by
 more than 3%. See the README's [Benchmarking](../README.md#benchmarking)
 section.
 
+## 9. Upgrading an existing site
+
+To upgrade an existing deployment (for example `spark-ds41f-1209` or `spark-ds41f-1126`) to
+`spark-ds41f-1214`:
+
+1. **Stop the running release** using the frozen recipe it started from (for example
+   `releases/spark-ds41f-1209/cluster.json`), then pull `main` (or check out tag
+   `spark-ds41f-1214`) on the head node:
+
+   ```sh
+   bin/spark --cluster-config releases/spark-ds41f-1209/cluster.json cluster stop --apply
+   git fetch --tags origin
+   git pull --ff-only origin main
+   ```
+
+2. **Download `DeepSeek-V4.1-Flash-1214` (`8108c1f4`)** onto every node (or download on one
+   node and copy `models--deepseek-ai--DeepSeek-V4.1-Flash-1214` plus `hub/blobs` to the
+   others):
+
+   ```sh
+   bin/spark doctor --download
+   ```
+
+   If your site upgrades from `spark-ds41f-1126` or earlier and its git-ignored
+   `config/nodes.json` or `config/nodes-*.local.json` still carries `"roce_gid_index": 3`,
+   delete `"roce_gid_index"` from every node entry (keeping `roce_subnets`). Verify with
+   `bin/spark doctor` (`configuration OK`).
+3. **Build, sync, and start `spark-ds41f:1214`:**
+
+   ```sh
+   bin/spark build prepare
+   bin/spark --cluster-config config/cluster.json build check
+   bin/spark --cluster-config config/cluster.json build image --apply
+   bin/spark --cluster-config config/cluster.json cluster sync --apply
+   bin/spark --cluster-config config/cluster.json cluster start --replace --apply
+   bin/spark --cluster-config config/cluster.json doctor --live
+   ```
+
+   On first boot with `1214`, `spark_ds41` fingerprints each Engram shard and automatically
+   repacks `cache/ds41_engram/engram-layer{1,14}-tp*-rank*-<digest>.packed` for `1214`,
+   removing legacy untagged or prior-checkpoint `.packed` files for that layer/rank so `1017`
+   Engram tables are never reused (`#1407`). `tp1`/`tp2-*` expert-slot packs also key on the
+   checkpoint revision and rebuild automatically. `TileLang` and `vLLM` namespace their JIT
+   cache entries automatically; to reclaim disk space from older builds' JIT caches while the
+   engine is stopped, run `bin/spark --cluster-config config/cluster.json cache clear --apply`
+   (the first boot after a clear recompiles the kernels).
+
 ## When something fails
+
+Keep the first error and the lines beginning with `spark report ` on
+stderr. Include those report lines, what you expected, what happened,
+and how often it happens. Redact the first error before sharing it.
+See [reporting a failure](model-watch.md#reporting-a-failure) for API
+incidents, stopped ranks and private logs.
 
 - [doctor.md](doctor.md) lists every check, what a failure means and its fix.
 - [recovery.md](recovery.md) covers host incidents: a node that stops

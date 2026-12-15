@@ -19,7 +19,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import spark_ds41f as spark
 
-CANDIDATE = "experiments/2026-10-26-spark-ds41f-candidate/candidate-55"
 NODES3 = {"ssh_user": "u", "nodes": [
     {"name": "dgx1", "head": True, "rank": 0, "management_ip": "1", "roce_peer_hcas": {}},
     {"name": "dgx2", "head": False, "rank": 1, "management_ip": "2", "roce_peer_hcas": {}},
@@ -105,16 +104,24 @@ class DirectoryMappingTest(unittest.TestCase):
             "tilelang": f"{mount}/spark-ds41f/jit/tilelang", "nv-compute": f"{mount}/spark-ds41f/jit/nv-compute",
             "triton": f"{mount}/spark-ds41f/jit/triton", "vllm": f"{mount}/spark-ds41f/jit/vllm"})
 
-    def test_a_candidate_profile_maps_the_same_way(self) -> None:
-        profile = spark.read_cluster(f"{CANDIDATE}/tp4.json")
+    def test_an_overlay_profile_maps_the_same_way(self) -> None:
+        base = spark.read_cluster("config/cluster.json", "tp4-ring")
+        profile = spark.cluster_recipe.overlay(
+            {"extends": {}, "set": {"environment": {"VLLM_SERVER_DEV_MODE": "1"}}},
+            base,
+        )
         mount = spark.host_path(profile, "{checkout}/cache")
         self.assertEqual(self.directories(profile)["tilelang"], f"{mount}/spark-ds41f/jit/tilelang")
 
     def test_an_arm_with_its_own_tilelang_directory_names_that_one(self) -> None:
-        profile = spark.read_cluster(f"{CANDIDATE}/rows24-attribution/tp4-no982-dev.json")
+        base = spark.read_cluster("config/cluster.json", "tp4-ring")
+        profile = spark.cluster_recipe.overlay(
+            {"extends": {}, "set": {"environment": {"TILELANG_CACHE_DIR": "/cache/tilelang/custom-arm"}}},
+            base,
+        )
         mount = spark.host_path(profile, "{checkout}/cache")
         found = self.directories(profile)
-        self.assertEqual(found["tilelang"], f"{mount}/tilelang/c55-rows24")
+        self.assertEqual(found["tilelang"], f"{mount}/tilelang/custom-arm")
         self.assertEqual(found["triton"], f"{mount}/spark-ds41f/jit/triton")
 
     def test_placeholders_are_rendered_as_the_mounts_are(self) -> None:
@@ -140,8 +147,8 @@ class DirectoryMappingTest(unittest.TestCase):
 
 class PathGuardTest(unittest.TestCase):
     def test_a_directory_two_below_the_mount_is_accepted(self) -> None:
-        self.assertEqual(spark.cache_host_directory(cluster(), "/cache/tilelang/c55-rows24"),
-                         "/h/r/cache/tilelang/c55-rows24")
+        self.assertEqual(spark.cache_host_directory(cluster(), "/cache/tilelang/custom-arm"),
+                         "/h/r/cache/tilelang/custom-arm")
         self.assertEqual(spark.cache_host_directory(cluster(), "/cache/a/./b/"), "/h/r/cache/a/b")
 
     def test_paths_a_clear_must_never_touch_are_refused(self) -> None:
@@ -557,6 +564,36 @@ class ClearTest(unittest.TestCase):
         run = Run(spark.command_cache_clear, apply=True, only=["vllm"], clears={"dgx1": lambda _script: completed()})
         self.assertEqual(run.code, 1)
         self.assertIn(f"ERROR: dgx1: {HOST_JIT}/vllm (vllm): not cleared: exit 0", run.err)
+
+    def test_multi_root_tilelang_cache_status_and_clear(self) -> None:
+        profile = cluster({"TILELANG_CACHE_DIR": "/cache/a/write:/cache/a/shared-ro"})
+        found, unset, refused = spark.profile_caches(profile, {"tilelang": spark.JIT_CACHES["tilelang"]})
+        self.assertEqual((unset, refused), ([], []))
+        self.assertEqual([d["container"] for d in found], ["/cache/a/write", "/cache/a/shared-ro"])
+        self.assertFalse(found[0].get("read_only", False))
+        self.assertTrue(found[1].get("read_only", False))
+
+        # cache status reports both roots and marks the fallback root read-only
+        status_run = Run(spark.command_cache_status, profile=profile)
+        self.assertEqual(status_run.code, 0)
+        self.assertIn("tilelang: TILELANG_CACHE_DIR=/cache/a/write\n", status_run.out)
+        self.assertIn(
+            "tilelang: TILELANG_CACHE_DIR=/cache/a/shared-ro (read-only lookup root; cache clear does not empty it)\n",
+            status_run.out,
+        )
+
+        # cache clear empties only the writable first root, never the read-only fallback root
+        clear_run = Run(spark.command_cache_clear, apply=True, only=["tilelang"], profile=profile)
+        self.assertEqual(clear_run.code, 0)
+        cleared_dirs = [script.splitlines()[1] for _, script in clear_run.scripts("clear")]
+        self.assertTrue(all(d.endswith("/a/write") for d in cleared_dirs), cleared_dirs)
+        self.assertFalse(any("shared-ro" in d for d in cleared_dirs), cleared_dirs)
+
+        # empty segment in multi-root path is refused
+        bad = cluster({"TILELANG_CACHE_DIR": "/cache/a/write:"})
+        _, _, bad_refused = spark.profile_caches(bad, {"tilelang": spark.JIT_CACHES["tilelang"]})
+        self.assertEqual(len(bad_refused), 1)
+        self.assertIn("empty segments", bad_refused[0])
 
 
 class ParserTest(unittest.TestCase):

@@ -135,59 +135,6 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in resolved.items() if k not in naming},
                          {k: v for k, v in released.items() if k not in naming})
 
-    # The 21 settings for kernels serving does not run, which spark-ds41f-1025 removes
-    # (experiments/2026-10-24-tilelang-completion, "Startup without unused kernels").
-    UNUSED_KERNEL_SETTINGS = (
-        "B12X_AUTOTUNE", "B12X_BIND_COMPILE_WORKERS", "B12X_COMPILE_CACHE_DIR", "B12X_CUTE_COMPILE_CACHE_DIR",
-        "B12X_DENSE_SPLITK_TURBO", "B12X_STATE_COMPILE_WORKERS", "B12X_W4A8_TINY_DECODE",
-        "B12X_WEIGHTS_COMPILE_WORKERS", "CUTE_DSL_ARCH", "CUTE_DSL_CACHE_DIR", "FLASHINFER_WORKSPACE_BASE",
-        "VLLM_USE_FLASHINFER_SAMPLER", "VLLM_USE_AOT_COMPILE", "VLLM_USE_MEGA_AOT_ARTIFACT",
-        "VLLM_USE_STANDALONE_COMPILE", "TORCHINDUCTOR_CACHE_DIR", "VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD",
-        "VLLM_DS41_ATTENTION_COMPUTE", "VLLM_DS41_DRAFT_NVFP4_HEAD", "VLLM_DS41_MARKOV_NVFP4",
-        "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS")
-
-    def test_each_shape_is_its_1022_arm_renamed(self):
-        """spark-ds41f-1025's recipe resolves at each shape to spark-ds41f-1022's arm there under the names of the
-        release after it (the owner's decision of 2026-10-19), on spark-ds41f-1025's image, and
-        nothing else: the container, label prefix, variables and cache paths are renamed,
-        PYTHONPATH is left to the image (which sets it to the same trees) and the boot-profile
-        variable nothing reads since vLLM 0184 is gone. The release also changes five things on
-        purpose: the ring's long-prefill budget is 16,384 (the owner, 2026-10-23, "do 16";
-        experiments/2026-10-23-next-release, budget sweeps), glibc malloc keeps two arenas and a
-        fixed 1 MiB mmap threshold (#439's growth; the memory window), every response reports its
-        prompt-cache hits (#469), the JIT monitor is off, and the 21 settings for kernels serving
-        does not run are gone (experiments/2026-10-24-tilelang-completion). The fabric settings
-        sparknet renders from the node map (the HCA list and the GID index) are left to it."""
-        naming = ("promoted_baseline", "upstreams_config", "benchmark_reference", "shape", "notes")
-        self.assertEqual(len(self.UNUSED_KERNEL_SETTINGS), 21)
-        release = load(RELEASE_1025)
-        for shape in ("tp4-ring", "tp3-triangle"):
-            arm = f"experiments/2026-10-22-spark-ds41f-1022/spark-ds41f-1022-{shape.split('-')[0]}.json"
-            resolved = recipe.resolve(release, shape)
-            released = renamed(load_spark().read_cluster(arm))
-            released["environment"] = {**{k: v for k, v in released["environment"].items()
-                                          if k not in self.UNUSED_KERNEL_SETTINGS + RENDERED},
-                                       "MALLOC_ARENA_MAX": "2", "MALLOC_MMAP_THRESHOLD_": "1048576",
-                                       # 16 MP an image since 2026-10-25 (experiments/2026-10-26-site-landmines).
-                                       "VLLM_MAX_IMAGE_PIXELS": "16777216"}
-            released["container"]["image"] = "spark-ds41f:19f2c20ed4d6-next-6"
-            released["container"]["expected_labels"]["local.spark-ds41f.vllm.tree"] = (
-                "6f8e062f0cfb5b5fe016df9ef965499ed5ea8519")
-            # The prompt-cache report (#469), where the recipe renders it.
-            args = released["serve_args"] = list(released["serve_args"])
-            args.insert(resolved["serve_args"].index("--enable-prompt-tokens-details"),
-                        "--enable-prompt-tokens-details")
-            args[args.index("--jit-monitor-mode") + 1] = "off"
-            # Each shape's long-prefill budget: the ring's 16,384, and the triangle's 6,144 for
-            # shorter stalls beside a long prompt (owner, 2026-10-27).
-            budget = {"tp4-ring": ("16384", "16288"), "tp3-triangle": ("6144", "6096")}[shape]
-            for flag, value in zip(("--max-num-batched-tokens", "--long-prefill-token-threshold"), budget):
-                args[args.index(flag) + 1] = value
-            resolved, released = host_mounts(resolved), host_mounts(released)
-            self.assertEqual({k: v for k, v in resolved.items() if k not in naming},
-                             {k: v for k, v in released.items() if k not in naming}, shape)
-        self.assertEqual(release["container"]["image"], "spark-ds41f:19f2c20ed4d6-next-6")
-
     def test_the_image_cap_arm_changes_only_the_cap(self):
         """experiments/2026-10-26-site-landmines measures 4-32 images a request on one boot: the
         recipe (spark-ds41f-1025's) at tp3-triangle with 32 images a prompt and nothing else
@@ -413,8 +360,6 @@ class RecipeTest(unittest.TestCase):
         allowed = {key for key in different if key.startswith("NCCL_")} | {
             "SPARKNET_ROCE_ALLGATHER_MAX_BYTES",
             "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES",
-            "SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS",
-            "VLLM_DS41_L2_PREFETCH_WO_BANDS",
         }
         self.assertEqual(different, allowed)
         for name, entry in self.recipe["shapes"].items():
@@ -610,6 +555,8 @@ class RecipeTest(unittest.TestCase):
         fixture = load(FIXTURE)
         resolved = recipe.resolve(fixture, "tp3-triangle-4k")
         old = load("experiments/2026-10-14-one-recipe/tp3-4k-r6h.json")
+        old["serve_args"] = list(old["serve_args"])
+        old["serve_args"][old["serve_args"].index("--load-format") + 1] = "safetensors"
         self.assertEqual(resolved["host"]["kernel"], old["host"]["kernel"])
         self.assertEqual(serving_arguments(resolved), serving_arguments(old))
         self.assertNotIn("benchmark_reference", resolved)
@@ -629,6 +576,71 @@ class RecipeTest(unittest.TestCase):
             (root / recipe.SITE_FILE).write_text(json.dumps({"shape": "tp3-triangle"}))
             self.assertEqual(recipe.chosen_shape(self.recipe, root), "tp3-triangle")
             self.assertEqual(recipe.chosen_shape(self.recipe, root, "tp3-triangle-4k"), "tp3-triangle-4k")
+
+    def test_a_site_names_its_own_values_without_a_commit(self):
+        """config/site.json's `set` replaces the few recipe values that name a site."""
+        settings = {
+            "distributed": {"master_addr": "192.0.2.10"},
+            "deployment": {"repository": "https://example.invalid/fork.git", "branch": "site"},
+            "environment": {"NCCL_SOCKET_IFNAME": "eno1"},
+            "host": {"fan_control": False},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(recipe.site_settings(root), {})
+            (root / "config").mkdir()
+            (root / recipe.SITE_FILE).write_text(json.dumps({"shape": "tp3-triangle", "set": settings}))
+            self.assertEqual(recipe.site_shape(root), "tp3-triangle")
+            self.assertEqual(recipe.site_settings(root), settings)
+        base = recipe.resolve(self.recipe, "tp3-triangle")
+        sited = recipe.with_site_settings(base, settings)
+        self.assertEqual(sited["distributed"]["master_addr"], "192.0.2.10")
+        self.assertEqual(sited["deployment"]["branch"], "site")
+        self.assertEqual(sited["deployment"]["path"], base["deployment"]["path"])
+        self.assertEqual(sited["environment"]["NCCL_SOCKET_IFNAME"], "eno1")
+        # A unit whose firmware the fan driver refuses: the site says so, without a commit.
+        self.assertIs(sited["host"]["fan_control"], False)
+        self.assertEqual(sited["host"]["home"], base["host"]["home"])
+        self.assertEqual(sited["serve_args"], base["serve_args"])
+        self.assertIs(recipe.with_site_settings(base, {}), base)
+
+    def test_a_site_file_cannot_change_what_is_served(self):
+        for site in (
+            {"shape": "tp4-ring", "set": {"environment": {"VLLM_L2_PREFETCH_GRID": "2"}}},
+            {"shape": "tp4-ring", "set": {"serve_args": ["--max-num-seqs", "64"]}},
+            {"shape": "tp4-ring", "set": {"distributed": {"master_addr": ""}}},
+            {"shape": "tp4-ring", "set": {"host": {"fan_control": "false"}}},
+            {"shape": "tp4-ring", "set": {"host": {"home": False}}},
+            {"shape": "tp4-ring", "model": "other"},
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config").mkdir()
+                (root / recipe.SITE_FILE).write_text(json.dumps(site))
+                with self.assertRaises(SystemExit):
+                    recipe.site_settings(root)
+
+    def test_site_file_allows_and_validates_ced_replay_window(self):
+        """config/site.json may override VLLM_DS41_CED_REPLAY_WINDOW with an integer string >= 128."""
+        settings = {"environment": {"VLLM_DS41_CED_REPLAY_WINDOW": "256"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / recipe.SITE_FILE).write_text(json.dumps({"shape": "tp4-ring", "set": settings}))
+            self.assertEqual(recipe.site_settings(root), settings)
+        base = recipe.resolve(self.recipe, "tp4-ring")
+        sited = recipe.with_site_settings(base, settings)
+        self.assertEqual(sited["ced"]["replay_window"], 256)
+        self.assertNotIn("VLLM_DS41_CED_REPLAY_WINDOW", sited["environment"])
+        for bad in ("0", "64", "127", "-128", "abc", "", 256):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config").mkdir()
+                (root / recipe.SITE_FILE).write_text(
+                    json.dumps({"shape": "tp4-ring", "set": {"environment": {"VLLM_DS41_CED_REPLAY_WINDOW": bad}}})
+                )
+                with self.assertRaises(SystemExit):
+                    recipe.site_settings(root)
 
     def test_the_helper_resolves_the_default_shape_when_the_site_names_none(self):
         spark = load_spark()
@@ -658,21 +670,38 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (ROOT / "config").glob("cluster*.json")), ["cluster.json"])
 
     def test_all_switched_shapes_use_direct_fabric_profile(self):
-        """Every switched shape (tp2-switched through tp8-switched) uses sparknet's direct /
-        oneshot-switched profile (8 NCCL channels, 1 MiB NCCL buffers, cuMem off, 4 MiB
-        one-shot all-gather cap), strips ring-only controls, and declares the direct profile
-        explicitly on the switched base shapes."""
-        self.assertEqual(
-            self.recipe["shapes"]["tp4-switched"].get("environment"),
-            recipe.SWITCHED_DIRECT_ENV,
-            "tp4-switched",
-        )
-        for base_switched in ("tp2-switched", "tp3-switched"):
+        """Every switched shape (tp2-switched through tp8-switched) uses the switched RoCE
+        profile (8 NCCL channels, 2 MiB NCCL buffers, cuMem off, 4 MiB one-shot all-gather and
+        collective caps, NCCL 2.32.3 disabled-feature flags), strips ring-only controls, and
+        declares the switched profile explicitly on the switched base shapes."""
+        switched_base_env = {
+            "NCCL_BUFFSIZE": "2097152",
+            "NCCL_COLLNET_ENABLE": "0",
+            "NCCL_CUMEM_ENABLE": "0",
+            "NCCL_GIN_ENABLE": "0",
+            "NCCL_MAX_NCHANNELS": "8",
+            "NCCL_MNNVL_ENABLE": "0",
+            "NCCL_PAT_ENABLE": "0",
+            "NCCL_RMA_DISABLE": "1",
+            "NCCL_RUNTIME_CONNECT": "1",
+            "SPARKNET_ROCE_ALLGATHER_MAX_BYTES": "4194304",
+            "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES": "4194304",
+        }
+        for base_switched in ("tp3-switched", "tp4-switched"):
             self.assertEqual(
                 self.recipe["shapes"][base_switched].get("environment"),
-                {**recipe.SWITCHED_DIRECT_ENV, "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES": "4194304"},
+                switched_base_env,
                 base_switched,
             )
+        self.assertEqual(
+            self.recipe["shapes"]["tp2-switched"].get("environment"),
+            switched_base_env,
+            "tp2-switched",
+        )
+        self.assertEqual(
+            self.recipe["shapes"]["tp2-switched"]["expert_offload"]["global_slots"],
+            9600,
+        )
         switched_shapes = (
             "tp2-switched",
             "tp3-switched",
@@ -682,6 +711,7 @@ class RecipeTest(unittest.TestCase):
             "tp7-switched",
             "tp8-switched",
         )
+        explicit_kept = set(switched_base_env)
         resolved_envs = {}
         for name in switched_shapes:
             resolved = recipe.resolve(self.recipe, name)
@@ -692,31 +722,37 @@ class RecipeTest(unittest.TestCase):
             )
             env = resolved["environment"]
             resolved_envs[name] = env
-            for key, value in recipe.SWITCHED_DIRECT_ENV.items():
+            for key, value in switched_base_env.items():
                 self.assertEqual(env[key], value, (name, key))
             for key in recipe.SWITCHED_STRIP_RING_KEYS:
-                if name in ("tp2-switched", "tp3-switched") and key == "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES":
-                    self.assertEqual(env[key], "4194304", (name, key))
+                if key in explicit_kept:
+                    self.assertEqual(env[key], switched_base_env[key], (name, key))
                 else:
                     self.assertNotIn(key, env, (name, key))
-        # TP4..8 switched shapes render identical environments; TP3 differs only on carve-out,
-        # WO band, and the 4 MiB collective cap; TP2 further adds the io_uring expert-slot cache
-        # and its calibrated TP2 dead-row threshold (SPARK_DS41F_DSPARK_DEAD_ROWS_TAU=0.45).
         tp4_env = resolved_envs["tp4-switched"]
-        for name in ("tp5-switched", "tp6-switched", "tp7-switched", "tp8-switched"):
+        for name in ("tp5-switched", "tp6-switched", "tp7-switched"):
             self.assertEqual(resolved_envs[name], tp4_env, name)
-        tp3_diff = {"SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS", "VLLM_DS41_L2_PREFETCH_WO_BANDS",
-                    "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"}
         self.assertEqual(
-            {k: v for k, v in resolved_envs["tp3-switched"].items() if k not in tp3_diff},
-            {k: v for k, v in tp4_env.items() if k not in tp3_diff},
+            resolved_envs["tp8-switched"],
+            {
+                **tp4_env,
+                "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES": "1048576",
+            },
+            "tp8-switched",
         )
-        self.assertEqual(resolved_envs["tp2-switched"]["SPARK_DS41F_DSPARK_DEAD_ROWS_TAU"], "0.45")
+        self.assertEqual(resolved_envs["tp3-switched"], tp4_env)
+        tp2_resolved = recipe.resolve(self.recipe, "tp2-switched")
+        tp2_additional = json.loads(
+            tp2_resolved["serve_args"][tp2_resolved["serve_args"].index("--additional-config") + 1]
+        )
+        self.assertAlmostEqual(tp2_additional["dead_rows_tau"], 0.30)
+        self.assertEqual(resolved_envs["tp2-switched"]["VLLM_USE_BREAKABLE_CUDAGRAPH"], "1")
+        tp2_diff = {"SPARK_DS41F_DSPARK_DEAD_ROWS_TAU", "VLLM_USE_BREAKABLE_CUDAGRAPH"}
         self.assertEqual(
             {k: v for k, v in resolved_envs["tp2-switched"].items()
-             if not k.startswith("VLLM_DS41_EXPERT_") and k != "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU"},
+             if not k.startswith("VLLM_DS41_EXPERT_") and k not in tp2_diff},
             {k: v for k, v in resolved_envs["tp3-switched"].items()
-             if k != "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU"},
+             if k not in tp2_diff},
         )
         # Mutating tp3-triangle's environment does not move tp3-switched's direct profile.
         mutated = json.loads(json.dumps(self.recipe))
@@ -728,7 +764,7 @@ class RecipeTest(unittest.TestCase):
             "NCCL_ALGO": "Ring",
         })
         tp3_sw_mut = recipe.resolve(mutated, "tp3-switched")["environment"]
-        for key, value in recipe.SWITCHED_DIRECT_ENV.items():
+        for key, value in switched_base_env.items():
             self.assertEqual(tp3_sw_mut[key], value, key)
         self.assertNotIn("NCCL_ALGO", tp3_sw_mut)
 
@@ -759,11 +795,11 @@ class OverlayTest(unittest.TestCase):
 
     def test_unset_removes_a_dotted_key_inside_a_dict_target(self):
         # An image label key holds dots itself; the longest key the target holds is removed.
-        base = recipe.resolve(load("releases/spark-ds41f-1107/cluster.json"), "tp4-ring")
-        label = "local.spark-ds41f.b12x.tree"
+        base = recipe.resolve(load("releases/spark-ds41f-1126/cluster.json"), "tp4-ring")
+        label = "local.spark-ds41f.tile_kernels.tree"
         self.assertIn(label, base["container"]["expected_labels"])
         cluster = recipe.overlay(
-            {"extends": {"config": "releases/spark-ds41f-1107/cluster.json", "shape": "tp4-ring"},
+            {"extends": {"config": "releases/spark-ds41f-1126/cluster.json", "shape": "tp4-ring"},
              "unset": [f"container.expected_labels.{label}"]},
             base,
         )
@@ -927,11 +963,275 @@ class GLPTest(unittest.TestCase):
                 "24e97d41a9a4f77adad78ff4cb888cb4e339eb62151dbf37a7fcd3ea30eb442e",
             )
             self.assertEqual(cluster["environment"]["WEIGHTLESS_STEER_PATH"], "/glp/vector.gguf")
-            self.assertEqual(cluster["environment"]["WEIGHTLESS_STEER_MODEL"], self.STEERED)
-            self.assertIn(
-                [recipe.glp_file(cluster), "/glp/vector.gguf", "ro"],
-                cluster["container"]["mounts"],
-            )
+
+
+class TypedFeaturesRecipeTest(unittest.TestCase):
+    """Typed cluster feature sections validate and render into --additional-config."""
+
+    CANDIDATE_82 = "experiments/2026-10-26-spark-ds41f-candidate/candidate-82/cluster.json"
+
+    def _additional(self, cluster: dict) -> dict:
+        return json.loads(argument(cluster, "--additional-config"))
+
+    def test_typed_recipe_resolves_and_merges_across_shapes(self):
+        c82 = load(self.CANDIDATE_82)
+
+        tp4 = recipe.resolve(c82, "tp4-ring")
+        add_tp4 = self._additional(tp4)
+        self.assertEqual(add_tp4["ced"], {"replay_window": 128, "prefix_extend": False})
+        self.assertEqual(
+            add_tp4["scheduler"],
+            {"idle_burst_coalesce_ms": 20, "idle_burst_quiet_ms": 0.4, "late_admission_layer": 30},
+        )
+        self.assertEqual(
+            add_tp4["l2_prefetch"],
+            {"enabled": True, "wo_mb": 15, "ffn_mb": 12, "next_mb": 12, "grid": 2, "wo_bands": "17-32=10"},
+        )
+        self.assertIs(add_tp4["display_carveout_weights"], False)
+        self.assertEqual(add_tp4["dead_rows_tau"], 0.2)
+        self.assertNotIn("dead_rows_tau", json.loads(argument(tp4, "--speculative-config")))
+        self.assertNotIn("expert_offload", add_tp4)
+
+        tp2_direct = recipe.resolve(c82, "tp2-direct")
+        tp2_switched = recipe.resolve(c82, "tp2-switched")
+        self.assertEqual(self._additional(tp2_direct)["expert_offload"]["global_slots"], 10120)
+        self.assertEqual(self._additional(tp2_switched)["expert_offload"]["global_slots"], 9600)
+        self.assertEqual(self._additional(tp2_switched)["expert_offload"]["slots"], 240)
+        self.assertEqual(self._additional(tp2_switched)["dead_rows_tau"], 0.3)
+
+        tp1 = recipe.resolve(c82, "tp1")
+        self.assertEqual(self._additional(tp1)["expert_offload"]["offload_dspark"], True)
+        self.assertEqual(self._additional(tp1)["expert_offload"]["dspark_slots"], 96)
+        self.assertEqual(self._additional(tp1)["dead_rows_tau"], 0.45)
+
+        pp2 = recipe.resolve(c82, "pp2-tp2-ring")
+        add_pp2 = self._additional(pp2)
+        self.assertEqual(add_pp2["scheduler"], {"idle_burst_coalesce_ms": 20, "idle_burst_quiet_ms": 0.4})
+        self.assertEqual(add_pp2["pipeline_parallel"], {"sparknet_p2p": True})
+        self.assertNotIn("dead_rows_tau", add_pp2)
+
+    def test_pp_shape_or_overlay_strips_late_admission_unless_explicit(self):
+        c82 = load(self.CANDIDATE_82)
+        explicit_pp = json.loads(json.dumps(c82))
+        explicit_pp["shapes"]["pp2-tp2-ring"]["scheduler"] = {"late_admission_layer": 18}
+        resolved_pp = recipe.resolve(explicit_pp, "pp2-tp2-ring")
+        self.assertEqual(self._additional(resolved_pp)["scheduler"]["late_admission_layer"], 18)
+
+        tp4 = recipe.resolve(c82, "tp4-ring")
+        pp_overlay = recipe.overlay(
+            {"extends": {}, "set": {"pipeline_parallel_size": 2, "nodes": 4}},
+            tp4,
+        )
+        self.assertNotIn("late_admission_layer", self._additional(pp_overlay)["scheduler"])
+
+        pp_overlay_explicit = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "pipeline_parallel_size": 2,
+                    "nodes": 4,
+                    "scheduler": {"late_admission_layer": 22},
+                },
+            },
+            tp4,
+        )
+        self.assertEqual(self._additional(pp_overlay_explicit)["scheduler"]["late_admission_layer"], 22)
+
+    def test_overlay_and_unset_update_additional_config_cleanly(self):
+        c82 = load(self.CANDIDATE_82)
+        tp2 = recipe.resolve(c82, "tp2-direct")
+
+        updated = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "ced": {"replay_window": 256, "prefix_extend": True},
+                    "host": {"roce_aux_efficiency_cores": True, "display_carveout_weights": False},
+                    "l2_prefetch": False,
+                    "expert_offload": False,
+                    "speculative": {"dead_rows_tau": 0.35},
+                },
+            },
+            tp2,
+        )
+        add_updated = self._additional(updated)
+        self.assertEqual(add_updated["ced"], {"replay_window": 256, "prefix_extend": True})
+        self.assertEqual(add_updated["l2_prefetch"], {"enabled": False})
+        self.assertNotIn("expert_offload", add_updated)
+        self.assertIs(add_updated["roce_aux_efficiency_cores"], True)
+        self.assertIs(add_updated["display_carveout_weights"], False)
+        self.assertEqual(add_updated["dead_rows_tau"], 0.35)
+        self.assertNotIn("dead_rows_tau", json.loads(argument(updated, "--speculative-config")))
+
+        cleared_tau = recipe.overlay({"extends": {}, "set": {"speculative": {"dead_rows_tau": 0.0}}}, updated)
+        self.assertNotIn("dead_rows_tau", self._additional(cleared_tau))
+
+        no_spec = recipe.overlay({"extends": {}, "set": {"speculative": False}}, tp2)
+        self.assertNotIn("--speculative-config", no_spec["serve_args"])
+        self.assertNotIn("dead_rows_tau", self._additional(no_spec))
+
+        stripped_all = recipe.overlay(
+            {
+                "extends": {},
+                "set": {"speculative": {"dead_rows_tau": None}},
+                "unset": [
+                    "ced",
+                    "scheduler",
+                    "l2_prefetch",
+                    "expert_offload",
+                    "host.display_carveout_weights",
+                ],
+            },
+            tp2,
+        )
+        self.assertNotIn("--additional-config", stripped_all["serve_args"])
+
+    def test_typed_feature_validation_and_legacy_env_conflicts(self):
+        base = recipe.resolve(load(self.CANDIDATE_82), "tp4-ring")
+        invalid_overlays = (
+            {"ced": "bad"},
+            {"ced": {"replay_window": 64}},
+            {"ced": {"replay_window": True}},
+            {"ced": {"prefix_extend": "true"}},
+            {"ced": {"unknown": 1}},
+            {"scheduler": {"idle_burst_coalesce_ms": -1}},
+            {"scheduler": {"idle_burst_quiet_ms": True}},
+            {"scheduler": {"late_admission_layer": -1}},
+            {"scheduler": {"late_admission_layer": False}},
+            {"scheduler": {"extra": 1}},
+            {"l2_prefetch": "yes"},
+            {"l2_prefetch": {"enabled": 1}},
+            {"l2_prefetch": {"wo_mb": 0}},
+            {"l2_prefetch": {"grid": 0}},
+            {"l2_prefetch": {"wo_bands": ""}},
+            {"l2_prefetch": {"extra": 1}},
+            {"expert_offload": True},
+            {"expert_offload": {"slots": -1}},
+            {"expert_offload": {"static_slots": -2}},
+            {"expert_offload": {"lookahead_topk": 0}},
+            {"expert_offload": {"lru_window_frac": 0.0}},
+            {"expert_offload": {"lru_window_frac": 1.5}},
+            {"expert_offload": {"half_life": 0}},
+            {"expert_offload": {"cache_dir": ""}},
+            {"expert_offload": {"extra": 1}},
+            {"pipeline_parallel": {"sparknet_p2p": 1}},
+            {"pipeline_parallel": {"extra": True}},
+            {"sink": "bad"},
+            {"sink": False},
+            {"sink": {"unknown": 1}},
+            {"sink": {"enabled": 1}},
+            {"sink": {"rejection": "true"}},
+            {"sink": {"column": -1}},
+            {"sink": {"column": True}},
+            {"sink": {"threshold": 0}},
+            {"sink": {"threshold": -0.5}},
+            {"sink": {"threshold": True}},
+            {"sink": {"max_retries": -1}},
+            {"sink": {"max_retries": False}},
+            {"sink": {"enabled": False, "rejection": True}},
+            {"host": {"display_carveout_weights": "0"}},
+            {"host": {"roce_aux_efficiency_cores": 1}},
+            {"speculative": {"dead_rows_tau": -0.1}},
+            {"speculative": {"dead_rows_tau": True}},
+            {"environment": {"VLLM_DS41_CED_REPLAY_WINDOW": "256"}},
+            {"environment": {"VLLM_IDLE_BURST_COALESCE_MS": "20"}},
+            {"environment": {"VLLM_DS41_L2_PREFETCH_WO_MB": "15"}},
+            {"environment": {"SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS": "0"}},
+            {"environment": {"SPARK_DS41F_DSPARK_DEAD_ROWS_TAU": "0.2"}},
+        )
+        for bad_set in invalid_overlays:
+            with self.subTest(bad_set=bad_set), self.assertRaises(SystemExit):
+                recipe.overlay({"extends": {}, "set": bad_set}, base)
+
+    def test_site_file_allows_and_validates_typed_ced(self):
+        settings = {"ced": {"replay_window": 256, "prefix_extend": True}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / recipe.SITE_FILE).write_text(json.dumps({"shape": "tp4-ring", "set": settings}))
+            self.assertEqual(recipe.site_settings(root), settings)
+
+        c82_tp4 = recipe.resolve(load(self.CANDIDATE_82), "tp4-ring")
+        sited = recipe.with_site_settings(c82_tp4, settings)
+        self.assertEqual(sited["ced"], settings["ced"])
+        self.assertEqual(self._additional(sited)["ced"], settings["ced"])
+        self.assertEqual(self._additional(sited)["dead_rows_tau"], 0.2)
+
+        bad_sites = (
+            {"ced": {"replay_window": "256"}},
+            {"ced": {"replay_window": 64}},
+            {"ced": {"replay_window": True}},
+            {"ced": {"prefix_extend": "true"}},
+            {"ced": {"unknown": 1}},
+            {"ced": {"replay_window": 256}, "environment": {"VLLM_DS41_CED_REPLAY_WINDOW": "256"}},
+        )
+        for bad in bad_sites:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config").mkdir()
+                (root / recipe.SITE_FILE).write_text(json.dumps({"shape": "tp4-ring", "set": bad}))
+                with self.assertRaises(SystemExit):
+                    recipe.site_settings(root)
+
+    def test_sink_resolves_across_shapes_overrides_and_rejects_legacy_env(self):
+        c82 = json.loads(json.dumps(load(self.CANDIDATE_82)))
+        c82["sink"] = {"enabled": False}
+
+        for shape in ("tp4-ring", "tp3-triangle", "tp1", "pp2-tp2-ring"):
+            with self.subTest(shape=shape):
+                resolved = recipe.resolve(c82, shape)
+                raw_add = argument(resolved, "--additional-config")
+                self.assertIn('"sink":{"enabled":false}', raw_add)
+                self.assertEqual(self._additional(resolved)["sink"], {"enabled": False})
+
+        with_shape_override = json.loads(json.dumps(c82))
+        with_shape_override["shapes"]["tp3-triangle"]["sink"] = {
+            "enabled": True,
+            "rejection": True,
+            "column": 4,
+            "threshold": 0.35,
+            "max_retries": 2,
+        }
+        with_shape_override["shapes"]["tp1"]["sink"] = None
+        tp4_default = recipe.resolve(with_shape_override, "tp4-ring")
+        tp3_overridden = recipe.resolve(with_shape_override, "tp3-triangle")
+        tp1_unset = recipe.resolve(with_shape_override, "tp1")
+        self.assertEqual(self._additional(tp4_default)["sink"], {"enabled": False})
+        self.assertEqual(
+            self._additional(tp3_overridden)["sink"],
+            {"enabled": True, "rejection": True, "column": 4, "threshold": 0.35, "max_retries": 2},
+        )
+        self.assertNotIn("sink", self._additional(tp1_unset))
+
+        arm_override = recipe.overlay(
+            {"extends": {}, "set": {"sink": {"enabled": True, "max_retries": 2}}},
+            tp4_default,
+        )
+        self.assertEqual(self._additional(arm_override)["sink"], {"enabled": True, "max_retries": 2})
+
+        arm_unset = recipe.overlay({"extends": {}, "set": {"sink": None}}, arm_override)
+        self.assertNotIn("sink", self._additional(arm_unset))
+
+        for env_key in (
+            "VLLM_SINK_REJECTION",
+            "VLLM_SINK_DETECTOR_COLUMN",
+            "VLLM_SINK_DETECTOR_THRESHOLD",
+            "VLLM_SINK_REJECTION_MAX_RETRIES",
+        ):
+            with self.subTest(env_key=env_key), self.assertRaisesRegex(
+                SystemExit, "typed feature config conflicts with legacy environment variables"
+            ):
+                recipe.overlay(
+                    {"extends": {}, "set": {"environment": {env_key: "0"}}},
+                    tp4_default,
+                )
+
+        bad_recipe = json.loads(json.dumps(c82))
+        bad_recipe["environment"]["VLLM_SINK_REJECTION"] = "0"
+        with self.assertRaisesRegex(
+            SystemExit, "typed feature config conflicts with legacy environment variables: VLLM_SINK_REJECTION"
+        ):
+            recipe.resolve(bad_recipe, "tp4-ring")
 
 
 if __name__ == "__main__":

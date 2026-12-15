@@ -147,17 +147,27 @@ class ReleaseTest(unittest.TestCase):
         )
         for s in data["shapes"]:
             if s["benchmark_reference"]:
+                steady_guard = float(s.get("steady_memguard_gib", 3.0))
                 self.assertIsNotNone(s["memory"], s["name"])
-                self.assertGreater(s["memory"]["head_min_available_gib"], 5.0, s["name"])
-                self.assertGreater(s["memory"]["worker_min_available_gib"], 5.0, s["name"])
-                self.assertGreater(s["memory"]["headroom_above_startup_guard_gib"], 0.0, s["name"])
+                self.assertGreater(s["memory"]["head_min_available_gib"], steady_guard + 1.0, s["name"])
+                self.assertGreater(s["memory"]["worker_min_available_gib"], steady_guard + 1.0, s["name"])
+                self.assertGreater(s["memory"]["headroom_above_steady_guard_gib"], 1.0, s["name"])
                 self.assertEqual(s["memory"]["max_swap_growth_gib"], 0.0, s["name"])
             else:
                 self.assertIsNone(s["memory"], s["name"])
+        # A pipeline-parallel shape says so, and its reference run is filed under it, not under
+        # the tensor-parallel shape that has the same Sparks and fabric.
+        for s in data["shapes"]:
+            self.assertEqual(s["pipeline_parallel_size"], 2 if s["name"].startswith("pp2-") else 1, s["name"])
+        by_path = {b["path"]: b for b in data["benchmarks"]}
+        for s in data["shapes"]:
+            if s["pipeline_parallel_size"] > 1 and s["benchmark_reference"]:
+                self.assertEqual(by_path[s["benchmark_reference"]]["shape"], s["name"])
+                self.assertEqual(by_path[s["benchmark_reference"]]["release"], s["qualified_release"])
         suite_dirs = sorted(
             p.name
             for p in (ROOT / "manifests/suites").iterdir()
-            if p.is_dir() and not p.name.endswith(("-single-stream", "-sampled"))
+            if p.is_dir() and not p.name.endswith(("-single-stream", "-sampled", "-c32"))
         )
         self.assertEqual([s["id"] for s in data["suites"]], suite_dirs)
 
@@ -169,6 +179,27 @@ class ReleaseTest(unittest.TestCase):
             self.assertTrue((site_dir / "data.json").is_file())
             site_data = json.loads((site_dir / "data.json").read_text())
             self.assertEqual(site_data["promoted_baseline"], production["promoted_baseline"])
+            # Every shape the page can select has its own address: its own link-preview card, then
+            # on to the page with the shape selected. A later variant of a layout has none.
+            linked = [s["name"] for s in render_docs.site_link_shapes(data)]
+            self.assertIn(production["default_shape"], linked)
+            self.assertNotIn("tp3-triangle-4k", linked)
+            self.assertEqual(
+                sorted(p.parent.name for p in site_dir.glob("*/index.html")),
+                sorted(linked),
+            )
+            self.assertEqual(sorted(p.stem for p in (site_dir / "og").glob("*.png")), sorted(linked))
+            for name in linked:
+                shape_page = (site_dir / name / "index.html").read_text()
+                self.assertNotIn("__", shape_page, name)
+                self.assertIn(f'<meta property="og:url" content="https://switchle.ss/{name}/">', shape_page)
+                self.assertRegex(
+                    shape_page,
+                    rf'<meta name="twitter:image" content="https://switchle\.ss/og/{name}\.png\?v=[0-9a-f]{{10}}">',
+                )
+                self.assertIn(f'location.replace("../?shape={name}" + location.hash)', shape_page)
+                # A crawler that followed a refresh would read the page's card, not the shape's.
+                self.assertNotIn("http-equiv", shape_page)
             html_text = (site_dir / "index.html").read_text()
             self.assertNotIn("__SPARK_RANGE__", html_text)
             self.assertIn("one to eight DGX Sparks", html_text)

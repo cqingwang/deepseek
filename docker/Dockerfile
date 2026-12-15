@@ -3,29 +3,27 @@
 # Built by `bin/spark build image` from the contexts that `bin/spark build
 # prepare` exports from upstreams.lock.json and patches/*/series.
 #
-# Canonical ARM64 nightly af1c0149, the same runtime base as the 2026-09-20
-# weekend image. Local Inference Lab's karmic-kraken-beta vLLM sits seven
-# commits after it with no native-source changes in between, so only the two
-# stable CUDA extensions are rebuilt from the overlaid source.
+# Supports both canonical vllm-project/vllm + packages/spark_ds41 builds
+# (`runtime-core-canonical` on `vllm/vllm-openai:cu135-nightly`, CUDA 13.5,
+# PyTorch 2.16, Python 3.14) and historical release locks (e.g. spark-ds41f-1126
+# and earlier on the af1c0149 nightly base).
 ARG BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:3cf14c52765a0f0c2f09035e05fa79e1e4b2f9788b64afa90fa41c1ff12d29cf
-# The stage every builder stage and runtime-core start from: `base`, the base image
-# and its CUDA 13.0.2, unless the lock lists sources.cuda_toolkit; `bin/spark build
-# image` then selects that toolkit's stage (`cuda-13-5`), passes its hash-verified
-# packages as the cuda-toolkit-debs context, and sets RUNTIME_CORE_STAGE to the stage
-# that re-wires and checks the toolkit on runtime-core (`runtime-core-cuda-13-5`).
-# Without a toolkit neither argument is passed and BuildKit builds neither stage.
+# The stage every builder stage and runtime-core start from: `base`, unless the
+# lock lists sources.cuda_toolkit; `bin/spark build image` then selects that
+# toolkit's stage (`cuda-13-5`), passes its hash-verified packages as the
+# cuda-toolkit-debs context, and sets RUNTIME_CORE_STAGE to the stage that
+# re-wires and checks the toolkit on runtime-core (`runtime-core-cuda-13-5`).
+# Canonical locks use the native CUDA 13.5 base image with `runtime-core-canonical`.
 ARG CUDA_STAGE=base
 ARG RUNTIME_CORE_STAGE=runtime-core
-# The image is the `runtime` stage unless the lock lists the TileLang sources;
-# `bin/spark build image` then selects `runtime-tilelang`, or
-# `runtime-tilelang-sparknet` when the lock also lists sparknet. BuildKit
-# builds only the stages the selected one needs, so a B12X-only build neither
-# builds TileLang nor needs its contexts, and its layers are unchanged.
-ARG RUNTIME_STAGE=runtime
-# The stage the TileLang runtime builds on: `runtime` (with B12X) while the lock
-# lists B12X, `runtime-core` (`runtime-core-cuda-13-5` in a CUDA 13.5 build) once it
-# does not; a build without B12X then needs no b12x-source context.
-ARG TILELANG_BASE_STAGE=runtime
+# The target image stage (`runtime-tilelang-sparknet` for current locks;
+# `runtime-tilelang` for standalone TileLang locks).
+# BuildKit builds only the stages the selected target needs.
+ARG RUNTIME_STAGE=runtime-tilelang-sparknet
+# The stage the TileLang runtime builds on: `runtime-core-canonical` for
+# canonical vLLM + spark_ds41 builds, or `runtime-core` / `runtime-core-cuda-13-5`
+# for standalone TileLang locks.
+ARG TILELANG_BASE_STAGE=runtime-core
 
 # The base image as it is: CUDA 13.0.2 (nvcc/ptxas 13.0.88, libcublasLt 13.1.1.3).
 FROM ${BASE_IMAGE} AS base
@@ -173,21 +171,17 @@ RUN set -eux; \
     cp -L /workspace/nccl/build/lib/libnccl.so.2 /opt/nccl/libnccl.so.2; \
     sha256sum /opt/nccl/libnccl.so.2 | cut -d" " -f1 > /opt/nccl/libnccl.so.2.sha256
 
-# TileLang 0.1.15 from tile-ai/tilelang with patches/tilelang and its pinned
-# submodules, and DeepSeek's TileKernels, as wheels for the TileLang kernel
-# backend. TileLang's CUDA stubs leave kernel compilation to run time, so no
-# GPU architecture is fixed here. The isolated build environment is held to
-# the base image's z3-solver, which TileLang links and loads at run time.
-# TileKernels takes its version from setuptools-scm, which an export without
-# Git metadata cannot supply.
+# TileLang from tile-ai/tilelang with the lock's patch series and its pinned
+# submodules, as a wheel for the TileLang kernel backend. TileLang's CUDA
+# stubs leave kernel compilation to run time, so no GPU architecture is fixed
+# here. The isolated build environment is held to the base image's z3-solver,
+# which TileLang links and loads at run time.
 FROM ${CUDA_STAGE} AS tilelang-builder
 
 USER root
 
 COPY --from=tilelang-source . /workspace/tilelang/
-COPY --from=tile_kernels-source . /workspace/tile_kernels/
 ARG TILELANG_COMPILE_JOBS=4
-ARG TILE_KERNELS_VERSION=unrecorded
 RUN set -eux; \
     z3=$(python3 -c 'import importlib.metadata as m; print(m.version("z3-solver"))'); \
     printf 'z3-solver==%s\n' "$z3" > /tmp/tilelang-build-constraints.txt; \
@@ -198,24 +192,27 @@ RUN set -eux; \
     NO_VERSION_LABEL=1 \
       python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
         /workspace/tilelang; \
-    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TILE_KERNELS=${TILE_KERNELS_VERSION} \
-      python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/tilelang \
-        /workspace/tile_kernels; \
-    ls /opt/tilelang/tilelang-*.whl /opt/tilelang/tile_kernels-*.whl
+    ls /opt/tilelang/tilelang-*.whl
 
-# sparknet (christopherowen/dgx-spark-networking): the one-shot RoCE
-# collectives vendored from B12X with spark's patches 0001-0011, used by the
-# TileLang family instead of b12x.comm.roce. Pure Python plus a C proxy.
+# sparknet (christopherowen/dgx-spark-networking): one-shot RoCE collectives,
+# PP P2P transport, and event-driven C proxy for DGX Spark.
 FROM ${CUDA_STAGE} AS sparknet-builder
 
 COPY --from=sparknet-source . /workspace/sparknet/
 RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet /workspace/sparknet && \
     ls /opt/sparknet/dgx_spark_networking-*.whl
 
-# Everything the image holds but B12X: the candidate vLLM tree with its two
-# rebuilt native extensions, the patched NCCL and the hash-locked CuTe DSL wheels.
-# While the lock lists B12X (spark-ds41f-1025 and earlier), `runtime` adds it on
-# top; a lock without it builds the TileLang runtime on this stage directly.
+# spark_ds41: standalone Spark DS4.1 runtime package (TileLang kernels, DSpark,
+# direct io_uring loader, O13 pool, display carve-out, sampler/spec-decode).
+FROM ${CUDA_STAGE} AS spark-ds41-builder
+
+COPY --from=spark_ds41-source . /workspace/spark_ds41/
+RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/spark_ds41 /workspace/spark_ds41 && \
+    ls /opt/spark_ds41/spark_ds41-*.whl
+
+# Core runtime stage: the candidate vLLM tree with its two rebuilt native
+# extensions, the patched NCCL and the hash-locked CuTe DSL wheels.
+# The TileLang runtime builds directly on this stage.
 FROM ${CUDA_STAGE} AS runtime-core
 
 # No usage reporting: vLLM's usage stats (stats.vllm.ai) stay off in every image and
@@ -433,64 +430,164 @@ assert torchvision.ops.nms(boxes, torch.tensor([1.0, 0.5]), 0.5).tolist() == [0]
 print("torch build checks passed")
 PY
 
-# B12X, while the lock lists it (spark-ds41f-1025 and earlier): its tree on
-# PYTHONPATH, installed without dependencies (patches/b12x moves its exact CuTe
-# DSL pin to the locked wheel set's version).
-FROM ${RUNTIME_CORE_STAGE} AS runtime
+# Canonical vLLM nightly base (native CUDA 13.5, PyTorch 2.16, CuTe DSL 4.8,
+# matching prebuilt vLLM C++ extensions) plus thin vLLM seam patches, rebased
+# NCCL and the standalone spark_ds41 wheel. Selected when the lock lists
+# spark_ds41 and uses the base image's prebuilt vLLM native extensions.
+FROM ${CUDA_STAGE} AS runtime-core-canonical
 
-ARG B12X_UPSTREAM=unrecorded
-ARG B12X_REF=unrecorded
-ARG B12X_REVISION=unrecorded
-ARG B12X_PATCH_HEAD=unrecorded
-ARG B12X_TREE=unrecorded
+ENV VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
 
-LABEL local.spark-ds41f.b12x.upstream="${B12X_UPSTREAM}" \
-      local.spark-ds41f.b12x.ref="${B12X_REF}" \
-      local.spark-ds41f.b12x.revision="${B12X_REVISION}" \
-      local.spark-ds41f.b12x.patch-head="${B12X_PATCH_HEAD}" \
-      local.spark-ds41f.b12x.tree="${B12X_TREE}"
+ARG BASE_IMAGE_NAME=unrecorded
+ARG BASE_IMAGE_DIGEST=unrecorded
+ARG VLLM_UPSTREAM=unrecorded
+ARG VLLM_REF=unrecorded
+ARG VLLM_REVISION=unrecorded
+ARG VLLM_PATCH_HEAD=unrecorded
+ARG VLLM_TREE=unrecorded
+ARG NCCL_UPSTREAM=unrecorded
+ARG NCCL_REF=unrecorded
+ARG NCCL_REVISION=unrecorded
+ARG NCCL_PATCH_HEAD=unrecorded
+ARG NCCL_TREE=unrecorded
+ARG SPARK_DS41_TREE=unrecorded
+ARG SPARK_DS41_VERSION=unrecorded
+ARG DEPLOYMENT_COMMIT=uncommitted
+ARG NCCL_VERSION_CODE=23203
 
-COPY --from=b12x-source . /opt/spark-ds41f/candidate/b12x/
-RUN python3 -m pip install --no-cache-dir --no-build-isolation --no-deps \
-      /opt/spark-ds41f/candidate/b12x
-RUN python3 - <<'PY'
+LABEL org.opencontainers.image.source="https://github.com/christopherowen/spark-ds41f" \
+      org.opencontainers.image.revision="${DEPLOYMENT_COMMIT}" \
+      org.opencontainers.image.base.name="${BASE_IMAGE_NAME}" \
+      org.opencontainers.image.base.digest="${BASE_IMAGE_DIGEST}" \
+      local.spark-ds41f.vllm.upstream="${VLLM_UPSTREAM}" \
+      local.spark-ds41f.vllm.ref="${VLLM_REF}" \
+      local.spark-ds41f.vllm.revision="${VLLM_REVISION}" \
+      local.spark-ds41f.vllm.patch-head="${VLLM_PATCH_HEAD}" \
+      local.spark-ds41f.vllm.tree="${VLLM_TREE}" \
+      local.spark-ds41f.nccl.upstream="${NCCL_UPSTREAM}" \
+      local.spark-ds41f.nccl.ref="${NCCL_REF}" \
+      local.spark-ds41f.nccl.revision="${NCCL_REVISION}" \
+      local.spark-ds41f.nccl.patch-head="${NCCL_PATCH_HEAD}" \
+      local.spark-ds41f.nccl.tree="${NCCL_TREE}" \
+      local.spark-ds41f.spark_ds41.tree="${SPARK_DS41_TREE}" \
+      local.spark-ds41f.spark_ds41.version="${SPARK_DS41_VERSION}"
+
+USER root
+
+COPY --from=vllm-source . /opt/spark-ds41f/candidate/vllm/
+COPY --from=spark_ds41-source . /opt/spark-ds41f/candidate/spark_ds41/
+COPY --from=nccl-builder /opt/nccl/ /opt/spark-ds41f/nccl/
+RUN set -eux; \
+    target=$(python3 -c 'from pathlib import Path; import nvidia.nccl; print(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")'); \
+    test -f "$target"; \
+    install -m 0755 /opt/spark-ds41f/nccl/libnccl.so.2 "$target"; \
+    rm /opt/spark-ds41f/nccl/libnccl.so.2
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      liburing-dev liburing2 pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=vllm-deletions deleted.txt /tmp/vllm-deleted.txt
+RUN set -eux; \
+    installed=$(python3 -c \
+      'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent)'); \
+    cp -a --no-clobber "$installed"/. /opt/spark-ds41f/candidate/vllm/vllm/; \
+    while read -r relative; do \
+      [ -n "$relative" ] || continue; \
+      rm -f "/opt/spark-ds41f/candidate/vllm/vllm/$relative"; \
+      echo "kept deletion: $relative"; \
+    done < /tmp/vllm-deleted.txt; \
+    rm -f /tmp/vllm-deleted.txt
+
+RUN --mount=type=bind,from=spark-ds41-builder,source=/opt/spark_ds41,target=/tmp/spark-ds41-wheels \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
+      /tmp/spark-ds41-wheels/spark_ds41-*.whl
+
+ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm
+ENV VLLM_NATIVE_CACHE_DIR=/opt/spark-ds41f/native
+
+RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    NCCL_VERSION_CODE=${NCCL_VERSION_CODE} \
+    SPARK_DS41_VERSION=${SPARK_DS41_VERSION} \
+    python3 - <<'PY'
+import ctypes
+import hashlib
 import importlib.metadata as metadata
+import os
+import subprocess
+from pathlib import Path
 
+import nvidia.nccl
+import torch
 from packaging.requirements import Requirement
 
-for raw_requirement in metadata.requires("b12x") or ():
-    requirement = Requirement(raw_requirement)
-    if requirement.marker and not requirement.marker.evaluate():
+SHARED = ("nvidia-cutlass-dsl", "quack-kernels")
+for consumer in ("vllm", "quack-kernels", "flashinfer-python", "nvidia-cudnn-frontend", "tokenspeed-mla"):
+    try:
+        requirements = metadata.requires(consumer) or ()
+    except metadata.PackageNotFoundError:
         continue
-    installed = metadata.version(requirement.name)
-    if requirement.specifier and installed not in requirement.specifier:
-        raise RuntimeError(f"B12X requires {requirement}, but {installed} is installed")
+    for raw_requirement in requirements:
+        requirement = Requirement(raw_requirement)
+        if not requirement.name.startswith(SHARED):
+            continue
+        if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        installed = metadata.version(requirement.name)
+        if requirement.specifier and installed not in requirement.specifier:
+            raise RuntimeError(f"{consumer} requires {requirement}, but {installed} is installed")
+
+import cutlass.base_dsl.enums  # noqa: F401
+import quack.compile_utils  # noqa: F401
+
+assert metadata.version("spark-ds41") == os.environ["SPARK_DS41_VERSION"]
+nccl = str(Path(nvidia.nccl.__path__[0]) / "lib/libnccl.so.2")
+code = int(os.environ["NCCL_VERSION_CODE"])
+compiled = torch.cuda.nccl.version()
+assert tuple(compiled[:3]) == (code // 10000, code // 100 % 100, code % 100), (compiled, code)
+version = ctypes.c_int()
+assert ctypes.CDLL(nccl).ncclGetVersion(ctypes.byref(version)) == 0
+assert version.value == code, version.value
+with open(nccl, "rb") as handle:
+    built = open("/opt/spark-ds41f/nccl/libnccl.so.2.sha256").read().strip()
+    assert hashlib.sha256(handle.read()).hexdigest() == built, "NCCL is not the patched build"
+for name in ("_C_stable_libtorch", "_moe_C_stable_libtorch"):
+    with open(f"/opt/spark-ds41f/candidate/vllm/vllm/{name}.abi3.so", "rb") as handle:
+        assert handle.read(4) == b"\x7fELF"
+
+from spark_ds41.direct_io import _native as direct_native
+from spark_ds41.engram_rows import _native as engram_native
+from spark_ds41.expert_slots import _native as expert_slots_native
+
+for label, mod in (
+    ("direct_io", direct_native),
+    ("engram_rows", engram_native),
+    ("expert_slots", expert_slots_native),
+):
+    builder = getattr(mod, "prebuild", mod._build)
+    native_path = builder()
+    linked = subprocess.check_output(["ldd", str(native_path)], text=True)
+    assert "liburing.so" in linked, f"{label} was built without io_uring"
+print("canonical runtime build checks passed")
 PY
 
-ENV PYTHONPATH=/opt/spark-ds41f/candidate/vllm:/opt/spark-ds41f/candidate/b12x
+RUN python3 - <<'PY'
+import glob
+import shutil
+import sysconfig
 
-RUN LIBRARY_PATH=/usr/local/cuda/lib64/stubs python3 - <<'PY'
-import subprocess
-
-import b12x.attention.compressed_sparse_mla  # noqa: F401
-import b12x.comm.roce  # noqa: F401
-import b12x.integration.vllm.loader  # noqa: F401
-import b12x.sequence.engram  # noqa: F401
-from b12x.comm.roce._proxy import load
-from b12x.loader._native import _build
-print("RoCE proxy ABI", load().roce_abi_version())
-native_path = _build()
-linked = subprocess.check_output(["ldd", native_path], text=True)
-assert "liburing.so" in linked, "B12X was built without io_uring row staging"
-print("B12X build checks passed")
+pure = sysconfig.get_paths()["purelib"]
+for pattern in ("b12x*", "flashinfer/experimental/b12x*"):
+    for entry in glob.glob(f"{pure}/{pattern}"):
+        shutil.rmtree(entry, ignore_errors=True)
 PY
 
 # The TileLang kernel backend: the patched TileLang replaces the base image's
-# tilelang 0.1.12 (vLLM's pin), and TileKernels is added, both without
-# dependencies. Every requirement must already hold; no shared package moves
-# back to suit one consumer (docs/upstreams.md). It builds on `runtime` while
-# the lock lists B12X and on `runtime-core` once it does not
-# (TILELANG_BASE_STAGE, set by `bin/spark build image`).
+# tilelang 0.1.12 (vLLM's pin), without dependencies. The kernels themselves
+# are spark_ds41's. Every requirement must already hold; no shared package moves
+# back to suit one consumer (docs/upstreams.md). It builds on `TILELANG_BASE_STAGE`,
+# set by `bin/spark build image`.
 FROM ${TILELANG_BASE_STAGE} AS runtime-tilelang
 
 ARG TILELANG_UPSTREAM=unrecorded
@@ -499,34 +596,27 @@ ARG TILELANG_REVISION=unrecorded
 ARG TILELANG_PATCH_HEAD=unrecorded
 ARG TILELANG_TREE=unrecorded
 ARG TILELANG_VERSION=unrecorded
-ARG TILE_KERNELS_UPSTREAM=unrecorded
-ARG TILE_KERNELS_REF=unrecorded
-ARG TILE_KERNELS_REVISION=unrecorded
-ARG TILE_KERNELS_PATCH_HEAD=unrecorded
-ARG TILE_KERNELS_TREE=unrecorded
-ARG TILE_KERNELS_VERSION=unrecorded
 
 LABEL local.spark-ds41f.tilelang.upstream="${TILELANG_UPSTREAM}" \
       local.spark-ds41f.tilelang.ref="${TILELANG_REF}" \
       local.spark-ds41f.tilelang.revision="${TILELANG_REVISION}" \
       local.spark-ds41f.tilelang.patch-head="${TILELANG_PATCH_HEAD}" \
-      local.spark-ds41f.tilelang.tree="${TILELANG_TREE}" \
-      local.spark-ds41f.tile_kernels.upstream="${TILE_KERNELS_UPSTREAM}" \
-      local.spark-ds41f.tile_kernels.ref="${TILE_KERNELS_REF}" \
-      local.spark-ds41f.tile_kernels.revision="${TILE_KERNELS_REVISION}" \
-      local.spark-ds41f.tile_kernels.patch-head="${TILE_KERNELS_PATCH_HEAD}" \
-      local.spark-ds41f.tile_kernels.tree="${TILE_KERNELS_TREE}"
+      local.spark-ds41f.tilelang.tree="${TILELANG_TREE}"
+
+ENV TORCH_DISABLE_NATIVE_JIT=1
 
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
     python3 -m pip install --no-cache-dir --no-deps --force-reinstall \
-      /tmp/tilelang-wheels/tilelang-*.whl /tmp/tilelang-wheels/tile_kernels-*.whl
+      /tmp/tilelang-wheels/tilelang-*.whl && \
+    python3 -m pip uninstall --yes tile_kernels
 RUN --mount=type=bind,from=tilelang-builder,source=/opt/tilelang,target=/tmp/tilelang-wheels \
-    TILELANG_VERSION=${TILELANG_VERSION} TILE_KERNELS_VERSION=${TILE_KERNELS_VERSION} \
+    TILELANG_VERSION=${TILELANG_VERSION} \
     python3 - <<'PY'
 import base64
 import csv
 import hashlib
 import importlib.metadata as metadata
+import importlib.util
 import io
 import os
 import zipfile
@@ -537,8 +627,9 @@ from packaging.utils import canonicalize_name
 
 built = {
     "tilelang": os.environ["TILELANG_VERSION"],
-    "tile_kernels": os.environ["TILE_KERNELS_VERSION"],
 }
+# The kernels are spark_ds41's: TileKernels is not part of the image.
+assert importlib.util.find_spec("tile_kernels") is None, "tile_kernels is installed"
 for name, version in built.items():
     installed = metadata.version(name)
     assert installed == version, f"{name} {installed} is installed, expected {version}"
@@ -578,10 +669,9 @@ for name in built:
     for raw in metadata.requires(name) or ():
         check(name, raw)
 
-# TileLang and B12X's CuTe DSL stack share apache-tvm-ffi, and TileKernels
-# needs TileLang: every consumer must accept the installed versions. The
-# serving vLLM is the candidate source, so its requirements/cuda.txt pins
-# apply rather than the base image's vLLM metadata.
+# TileLang and CuTe DSL share apache-tvm-ffi: every consumer must accept the
+# installed versions. The serving vLLM is the candidate source, so its
+# requirements/cuda.txt pins apply rather than the base image's vLLM metadata.
 SHARED = {"apache-tvm-ffi", "tilelang"}
 for dist in metadata.distributions():
     consumer = canonicalize_name(dist.metadata["Name"] or "")

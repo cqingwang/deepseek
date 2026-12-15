@@ -181,6 +181,7 @@ def configuration(
         cluster["deployment"]["launch_enabled"] = launch_enabled
         if branch is not None:
             cluster["deployment"]["branch"] = branch
+    cluster = cluster_recipe.with_site_settings(cluster, cluster_recipe.site_settings(ROOT))
     if "host" in cluster:
         cluster["host"]["home"] = node_home(cluster["host"].get("home"), nodes.get("ssh_user"))
     if (is_recipe_config or (is_overlay_config and not overlay_sets_master)) and cluster.get("distributed", {}).get("master_addr") == "10.0.1.71":
@@ -339,17 +340,26 @@ def cpu_capacities(text: str) -> dict[int, int]:
     return out
 
 
-def cpuset_problems(node_name: str, configured: str | None, live: str, capacities: dict[int, int]) -> list[str]:
-    """A pinned profile must run pinned, on exactly the node's fast cores."""
+def cpuset_problems(
+    node_name: str,
+    configured: str | None,
+    live: str,
+    capacities: dict[int, int],
+    extra_cpus: str | None = None,
+) -> list[str]:
+    """A pinned profile must run pinned on the node's fast cores (plus any
+    explicitly configured NCCL proxy efficiency cores)."""
     if configured is None:
         return []
     problems = []
     if cpu_list(live) != cpu_list(configured):
         problems.append(f"{node_name}: container runs on CPUs {live or 'all'}, the profile pins {configured}")
     fast = fast_cpus(capacities)
-    if fast and cpu_list(configured) != fast:
-        problems.append(f"{node_name}: --cpuset-cpus={configured} is not this node's fast cores "
-                        f"({','.join(map(str, sorted(fast)))})")
+    expected = fast | cpu_list(extra_cpus) if (fast and extra_cpus) else fast
+    if expected and cpu_list(configured) != expected:
+        label = "fast + proxy cores" if extra_cpus else "fast cores"
+        problems.append(f"{node_name}: --cpuset-cpus={configured} is not this node's {label} "
+                        f"({','.join(map(str, sorted(expected)))})")
     return problems
 
 
@@ -378,7 +388,10 @@ def transfer_target(nodes: dict, node: dict) -> str:
     return f"{nodes['ssh_user']}@{host}"
 
 
-SSH_CONTROL_DIR = Path(tempfile.gettempdir()) / f"spark-ssh-{os.getuid()}"
+_TMP_BASE = Path(tempfile.gettempdir())
+if len(str(_TMP_BASE)) > 24 and Path("/tmp").is_dir():
+    _TMP_BASE = Path("/tmp")
+SSH_CONTROL_DIR = _TMP_BASE / f"spark-ssh-{os.getuid()}"
 
 
 def ssh_options() -> list[str]:
@@ -644,6 +657,61 @@ def node_glp_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
                 f"{cluster['glp']['sha256']}; remove it and {fix}"]
     # Every rank holds the same image and file, so the head's reader speaks for all.
     return glp_reader_problems(cluster, nodes, node, path) if node.get("head") else []
+
+
+_NODE_MODEL_CHECK = """
+import json, os, sys
+root = sys.argv[1]
+if not os.path.isdir(root):
+    print(json.dumps({"missing": root})); raise SystemExit(0)
+names = sorted(os.listdir(root))
+full = lambda n: os.path.join(root, n)
+dangling = [n for n in names if os.path.islink(full(n)) and not os.path.exists(full(n))]
+shards = [n for n in names if n.endswith(".safetensors") and os.path.isfile(full(n)) and os.path.getsize(full(n)) > 0]
+listed = []
+if os.path.isfile(full("model.safetensors.index.json")):
+    with open(full("model.safetensors.index.json"), encoding="utf-8") as handle:
+        listed = sorted(set(json.load(handle).get("weight_map", {}).values()))
+print(json.dumps({"config": os.path.isfile(full("config.json")), "shards": len(shards),
+                  "dangling": dangling, "absent": [n for n in listed if n not in shards]}))
+"""
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
+def node_model_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
+    """The selected model's snapshot on one node: present, with its config and every weight
+    shard. It reads names and sizes only and hashes nothing, so it costs a directory
+    listing; a download cut short or an older revision shows here, not at the start."""
+    if "models" not in cluster:
+        return []
+    path = host_path(cluster, cluster_recipe.model_snapshot(cluster))
+    result = run_ssh(nodes, node, "python3", "-c", _NODE_MODEL_CHECK, path)
+    if result.returncode == 255:
+        return [f"{node['name']}: cannot check the model snapshot: {result.stderr.strip()}"]
+    download = cluster_recipe.model_download(cluster)
+    fix = (f"run `{download}` on the node" if download else f"copy the snapshot to {path}") + " (docs/setup.md, Model)"
+    try:
+        report = json.loads(result.stdout.strip())
+    except ValueError:
+        return [f"{node['name']}: cannot inspect the model snapshot at {path}: "
+                f"{result.stderr.strip() or result.stdout.strip()}"]
+    if "missing" in report:
+        return [f"{node['name']}: the model snapshot is missing: {path}; {fix}"]
+    problems = []
+    if not report.get("config"):
+        problems.append(f"{node['name']}: the model snapshot {path} has no config.json; {fix}")
+    if report.get("dangling"):
+        problems.append(f"{node['name']}: the model snapshot {path} links to files the cache does not hold "
+                        f"({_some(report['dangling'])}); {fix}")
+    if report.get("absent"):
+        problems.append(f"{node['name']}: the model snapshot {path} lacks weight shards its index lists "
+                        f"({_some(report['absent'])}); {fix}")
+    elif not report.get("shards"):
+        problems.append(f"{node['name']}: the model snapshot {path} holds no weight files; {fix}")
+    return problems
 
 
 def repository_revision(revision: str = "HEAD") -> str:

@@ -158,24 +158,62 @@ def image_copies(cluster: dict, nodes: dict, cluster_config: str,
     return identity, None, [node for node, held in zip(nodes["nodes"], found) if held != identity]
 
 
+def image_relay(nodes: dict, node: dict) -> dict | None:
+    """A transfer_host names a link from the head, not a cluster-wide address.
+
+    When the build host is a mapped worker across the ring from this
+    destination, originate that transfer on the directly connected head.
+    """
+    if not node.get("transfer_host") or node.get("head"):
+        return None
+    hosts = local_host_aliases()
+    sources = [n for n in nodes["nodes"] if n["name"].lower() in hosts]
+    if len(sources) != 1 or sources[0].get("head") or sources[0] == node:
+        return None
+    peers = sources[0].get("roce_peer_hcas")
+    target = str(node.get("rank"))
+    if not peers or target in peers:
+        return None
+    head = head_node(nodes)
+    return head if target in head.get("roce_peer_hcas", {}) else None
+
+
+def image_transfer_order(nodes: dict, differ: list[dict]) -> list[dict]:
+    """Stage a missing relay image before loading workers, even on unsorted maps."""
+    if any(image_relay(nodes, node) for node in differ):
+        return sorted(differ, key=lambda node: not node.get("head"))
+    return differ
+
+
 def load_image(nodes: dict, node: dict, tag: str, identity: dict) -> str | None:
-    """Copy this host's tag to a node over its transfer link and check its full content;
-    None on success, else the failure."""
+    """Copy the selected image and verify the full content on the destination."""
     target = transfer_target(nodes, node)
+    relay = image_relay(nodes, node)
+    # A head that already had the image may have changed since inspection.
+    if relay and image_identity(nodes, relay, tag) != identity:
+        return (f"{node['name']}: refusing to load {tag} via {relay['name']}: "
+                "head image content differs from the selected build")
+    # The controller's multiplexing directory is local to the controller.
+    options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] if relay else ssh_options()
     pipeline = (
         f"docker save {shlex.quote(tag)} | "
-        f"ssh {shlex.join(ssh_options())} {shlex.quote(target)} docker load"
+        f"ssh {shlex.join(options)} {shlex.quote(target)} docker load"
     )
-    result = subprocess.run(
-        ["bash", "-o", "pipefail", "-c", pipeline],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    command = ["bash", "-o", "pipefail", "-c", pipeline]
+    if relay:
+        result = run_ssh(nodes, relay, *command)
+    else:
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, check=False)
     if result.returncode:
         detail = result.stderr.strip() or result.stdout.strip()
-        return f"{node['name']}: failed to load {tag}: {detail}"
+        hint = ""
+        if "Could not resolve hostname" in detail or "Temporary failure in name resolution" in detail:
+            hint = (f" Check the node map's transfer_host from {relay['name']}." if relay else
+                    " Check the node map's transfer_host from this host. If the head already "
+                    "has this image, review the same sync plan there before retrying.")
+        via = f" via {relay['name']}" if relay else ""
+        return f"{node['name']}: failed to load {tag}{via} (exit={result.returncode}): {detail}{hint}"
     if image_identity(nodes, node, tag) != identity:
         return f"{node['name']}: image content for {tag} does not match after load"
     return None
@@ -263,6 +301,40 @@ def remote_runtime_problems(
         return [problem for node_problems in findings for problem in node_problems]
 
 
+def existing_container_message(name: str, inspection: str) -> str:
+    """Why a start refuses a container that is already there, and what to do about it.
+
+    A running one is an engine that serves or is still starting (a first start compiles
+    every kernel and is quiet for a long time); a stopped one is what an earlier start or
+    stop left for inspection."""
+    try:
+        state = json.loads(inspection)[0]["State"]
+    except (ValueError, LookupError, TypeError):
+        state = {}
+    if state.get("Running"):
+        return (
+            f"container {name} is already running (since {state.get('StartedAt', 'an unknown time')}): "
+            "it is serving, or an earlier start is still compiling kernels. Check it with "
+            "`doctor --live`; to stop it and start again, pass --replace"
+        )
+    return (
+        f"a stopped container {name} is left from an earlier start or stop; "
+        "pass --replace to remove it and start again"
+    )
+
+
+def checkout_mount_sources(cluster: dict, checkout: str) -> list[str]:
+    """The read-write mount sources the profile keeps inside the deployment checkout (the
+    JIT cache). They are git-ignored, so a fresh clone lacks them; `cluster sync` creates
+    them with the checkout. A source anywhere else is the site's to provide."""
+    inside = []
+    for source, _, mode in cluster["container"]["mounts"]:
+        directory = PurePosixPath(host_path(cluster, source))
+        if mode == "rw" and ".." not in directory.parts and PurePosixPath(checkout) in directory.parents:
+            inside.append(str(directory))
+    return inside
+
+
 def mount_test_script(cluster: dict) -> str:
     """One remote script testing every mount source (writable for rw, readable for ro)."""
     lines = []
@@ -338,7 +410,12 @@ def node_runtime_problems(
     mounts = run_ssh(nodes, node, "sh", "-c", mount_test_script(cluster))
     for line in mounts.stdout.splitlines():
         mode, _, source = line.partition(" ")
-        problems.append(f"{node['name']}: {mode} mount source is unavailable: {source}")
+        hint = (
+            f" (`cluster sync --apply` creates it, or run `mkdir -p {source}` on the node)"
+            if source in checkout_mount_sources(cluster, repository_path(cluster)) else ""
+        )
+        problems.append(f"{node['name']}: {mode} mount source is unavailable: {source}{hint}")
+    problems.extend(node_model_problems(cluster, nodes, node))
     problems.extend(node_glp_problems(cluster, nodes, node))
     image = run_ssh(
         nodes,
@@ -373,9 +450,7 @@ def node_runtime_problems(
                 problems.append(finding if node["head"] else Drift(finding))
     existing = run_ssh(nodes, node, "docker", "inspect", name)
     if existing.returncode == 0 and not allow_existing:
-        problems.append(
-            f"{node['name']}: container {name} already exists; use --replace explicitly"
-        )
+        problems.append(f"{node['name']}: {existing_container_message(name, existing.stdout)}")
     # --replace replaces only a container of this profile's name: an engine serving under
     # another (an arm from before the rename to spark-ds41f, or after it) would keep the GPU.
     others = run_ssh(nodes, node, "docker", "ps", *serving_filters(cluster),
@@ -393,6 +468,30 @@ def node_runtime_problems(
     return problems
 
 
+def kernel_agreement_problems(nodes: dict) -> list[str]:
+    """Every rank on one kernel and one page size.
+
+    The recipe is qualified on one kernel; a node on another is a warning, because a newer
+    kernel is unqualified rather than known bad. Ranks that differ from each other are a
+    problem whatever they run: mixed rank state is what makes a cluster slow or wrong
+    without saying why. A node that cannot be read is another check's to report."""
+    if len(nodes["nodes"]) < 2:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
+        results = list(pool.map(
+            lambda node: run_ssh(nodes, node, "sh", "-c", "uname -r; getconf PAGESIZE"), nodes["nodes"]))
+    running = {}
+    for node, result in zip(nodes["nodes"], results):
+        lines = result.stdout.split()
+        if result.returncode == 0 and len(lines) == 2:
+            running[node["name"]] = f"{lines[0]} with {lines[1]}-byte pages"
+    if len(set(running.values())) < 2:
+        return []
+    return ["the nodes run different kernels: "
+            + ", ".join(f"{name} {kernel}" for name, kernel in running.items())
+            + "; boot every node into the same kernel before starting"]
+
+
 def start_findings(
     cluster: dict, nodes: dict, upstreams: dict, *, allow_existing: bool, cluster_config: str
 ) -> list[str]:
@@ -400,6 +499,7 @@ def start_findings(
     against this checkout's commit. They only read, so the plan makes them too."""
     return [
         *local_deployment_problems(cluster, nodes, upstreams),
+        *kernel_agreement_problems(nodes),
         *remote_runtime_problems(cluster, nodes, repository_revision(),
                                  allow_existing=allow_existing, cluster_config=cluster_config),
     ]
@@ -418,12 +518,31 @@ def report_start_findings(findings: list[str], cluster_config: str, file) -> boo
     return not problems
 
 
-def image_plan(tag: str, problem: str | None, differ: list[dict]) -> str:
+def image_plan(tag: str, problem: str | None, differ: list[dict], nodes: dict | None = None) -> str:
     if problem:
         return f"image: not copied: {problem}"
     if not differ:
         return f"image: every node has this host's {tag}"
-    return f"image: copy {tag} from this host to {', '.join(node['name'] for node in differ)}"
+    targets = []
+    for node in image_transfer_order(nodes, differ) if nodes else differ:
+        relay = image_relay(nodes, node) if nodes else None
+        targets.append(node["name"] + (f" via {relay['name']}" if relay else ""))
+    return f"image: copy {tag} from this host to {', '.join(targets)}"
+
+
+def record_operation_failure(args, stage, detail="", node=None):
+    """Keep only fixed signatures for the report. Raw stderr can include URLs and hostnames."""
+    args._failure_stage = stage
+    args._failure_rank = node.get("rank") if node else None
+    for signature in (
+        "Could not resolve hostname", "Temporary failure in name resolution",
+        "No space left on device", "Permission denied", "Connection refused",
+        "Connection timed out", "does not match after load", "stopped before readiness",
+        "API did not become ready", "memguard is no longer active",
+    ):
+        if signature in detail:
+            args._failure_signal = signature
+            break
 
 
 def sync_image(args: argparse.Namespace, revision: str, cluster_config: str) -> int:
@@ -440,10 +559,11 @@ def sync_image(args: argparse.Namespace, revision: str, cluster_config: str) -> 
     if problem:
         print(f"WARN: image not copied: {problem}", file=sys.stderr)
         return 0
-    for node in differ:
+    for node in image_transfer_order(nodes, differ):
         started = time.monotonic()
         failure = load_image(nodes, node, tag, identity)
         if failure:
+            record_operation_failure(args, "image transfer", failure, node)
             print(f"ERROR: {failure}", file=sys.stderr)
             return 1
         print(f"{node['name']}: loaded {tag} in {time.monotonic() - started:.0f} s", flush=True)
@@ -466,7 +586,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
     if not args.apply:
         if revision == repository_revision():
             _, problem, differ = image_copies(cluster, nodes, config_relative)
-            print(image_plan(cluster["container"]["image"], problem, differ))
+            print(image_plan(cluster["container"]["image"], problem, differ, nodes))
         else:
             print(f"image: then copy the one {config_relative} names at {revision} from this host "
                   "to every node whose copy differs")
@@ -522,9 +642,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
         if normalized_repository_url(remote_origin) != normalized_repository_url(
             cluster["deployment"]["repository"]
         ):
-            raise SystemExit(
-                f"{node['name']}: origin {remote_origin!r} is not the configured repository"
-            )
+            raise SystemExit(f"{node['name']}: origin is not the configured repository")
         previous[node["name"]] = old_revision
 
     # Read before any checkout: on the head node the checkout can be ROOT, and
@@ -543,6 +661,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
         result = remote_shell(nodes, node, fetch_script)
         if result.returncode:
             detail = result.stderr.strip() or result.stdout.strip()
+            record_operation_failure(args, "fetch", detail, node)
             raise SystemExit(f"{node['name']}: fetch failed: {detail}")
 
     changed: list[dict] = []
@@ -562,6 +681,11 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
                 if copied.returncode:
                     detail = copied.stderr.strip() or copied.stdout.strip()
                     raise RuntimeError(f"{node['name']}: cannot copy {relative}: {detail}")
+            for directory in checkout_mount_sources(cluster, path):
+                made = run_ssh(nodes, node, "mkdir", "-p", directory)
+                if made.returncode:
+                    detail = made.stderr.strip() or made.stdout.strip()
+                    raise RuntimeError(f"{node['name']}: cannot create {directory}: {detail}")
             doctor = run_ssh(
                 nodes,
                 node,
@@ -574,6 +698,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
                 detail = doctor.stdout.strip() or doctor.stderr.strip()
                 raise RuntimeError(f"{node['name']}: doctor failed after checkout: {detail}")
     except RuntimeError as error:
+        record_operation_failure(args, "checkout", str(error), node)
         print(f"ERROR: {error}", file=sys.stderr)
         print("rolling changed checkouts back", file=sys.stderr)
         for node in reversed(changed):
@@ -706,6 +831,15 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
             "echo 0 > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
             "fi; "
             "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
+            "done; "
+            "elif [ -w /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages ]; then "
+            "for _pass in 1 2; do "
+            "hp32=$(awk '/^MemFree:/{v=int(($2-4194304)/32768); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+            "if [ -n \"$hp32\" ] && [ \"$hp32\" -gt 0 ] 2>/dev/null; then "
+            "echo \"$hp32\" > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
+            "echo 0 > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
+            "fi; "
+            "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
             "done; fi",
         )
         if res.returncode:
@@ -719,6 +853,18 @@ def defragment_buddy_memory(nodes: dict, target_nodes: list[dict]) -> None:
         print(f"WARN: {warning}", file=sys.stderr, flush=True)
 
 
+STARTUP_REPORT_SECONDS = 60
+
+
+def startup_progress(nodes: dict, head: dict, name: str, elapsed: int) -> str:
+    """One line for a start that is still running: the time so far and the head rank's
+    latest log line, so a long kernel compilation does not read as a hang."""
+    logs = run_ssh(nodes, head, "docker", "logs", "--tail", "1", name)
+    lines = (logs.stdout or logs.stderr).strip().splitlines()
+    latest = lines[-1].strip()[:160] if lines else "no log line yet"
+    return f"still starting after {elapsed // 60}m{elapsed % 60:02d}s; {head['name']}: {latest}"
+
+
 def wait_for_api(cluster: dict, nodes: dict) -> None:
     head = next(node for node in nodes["nodes"] if node["head"])
     name = container_name(cluster, head)
@@ -726,8 +872,19 @@ def wait_for_api(cluster: dict, nodes: dict) -> None:
     timeout = int(cluster["deployment"]["ready_timeout_seconds"])
     deadline = time.monotonic() + timeout
     unreachable_since: dict[str, float] = {}
-    print(f"waiting up to {timeout}s for {head['name']} API readiness", flush=True)
+    print(
+        f"waiting up to {timeout}s for {head['name']} API readiness. A first start compiles "
+        "every kernel into the JIT cache and can take 45 minutes; later starts take about "
+        "two minutes. Leave it running: a second `cluster start` does not speed it up",
+        flush=True,
+    )
+    started = time.monotonic()
+    next_report = started + STARTUP_REPORT_SECONDS
+    last_curl = None
     while time.monotonic() < deadline:
+        if time.monotonic() >= next_report:
+            next_report += STARTUP_REPORT_SECONDS
+            print(startup_progress(nodes, head, name, int(time.monotonic() - started)), flush=True)
         unavailable = False
         for node in nodes["nodes"]:
             state = run_ssh(
@@ -759,13 +916,10 @@ def wait_for_api(cluster: dict, nodes: dict) -> None:
                 )
             if not state.stdout.startswith("true "):
                 state_detail = state.stdout.strip() or state.stderr.strip() or "absent"
-                logs = run_ssh(nodes, node, "docker", "logs", "--tail", "20", name)
-                log_detail = (logs.stdout or logs.stderr).strip()
-                if len(log_detail) > 4000:
-                    log_detail = log_detail[-4000:]
                 raise RuntimeError(
-                    f"{node['name']}: {name} stopped before readiness "
-                    f"({state_detail})\n{log_detail}"
+                    f"{node['name']} rank={node['rank']}: {name} stopped before readiness "
+                    f"after {int(time.monotonic() - started)}s ({state_detail}). "
+                    "Check the rank report and the spark-memguard journal."
                 )
             if not memguard_is_active(cluster, nodes, node):
                 raise RuntimeError(
@@ -789,10 +943,15 @@ def wait_for_api(cluster: dict, nodes: dict) -> None:
         if result.returncode == 0:
             print("API ready; JIT/autotuning startup has completed", flush=True)
             return
+        last_curl = result.returncode
         time.sleep(1)
     unreachable = ", ".join(sorted(unreachable_since))
     suffix = f"; unreachable nodes: {unreachable}" if unreachable else ""
-    raise RuntimeError(f"API did not become ready within {timeout}s{suffix}")
+    probe = "no API probe completed" if last_curl is None else f"last curl exit={last_curl}"
+    raise RuntimeError(
+        f"{head['name']} rank={head['rank']}: API did not become ready within "
+        f"{timeout}s ({probe}){suffix}. Check the rank reports for startup failures."
+    )
 
 
 def memguard_settings(cluster: dict, phase: str, mode: str = "running", node: dict | None = None) -> list[str]:
@@ -846,24 +1005,21 @@ def preserve_failed_start_logs(
     cluster: dict,
     nodes: dict,
     started: list[dict],
-    cluster_config: str,
 ) -> Path | None:
-    """Copy complete container logs locally before rollback removes containers."""
+    """Keep raw logs private. Print only bounded rank details before rollback."""
     if not started:
         return None
 
-    config_path = ROOT / cluster_config
-    if config_path.parent.parent == ROOT / "experiments":
-        base = config_path.parent / "runs" / "failed-starts"
-    else:
-        base = ROOT / "results" / "private" / "failed-starts"
+    from .failure_report import rank_report
+
+    base = ROOT / "results" / "private" / "failed-starts"
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    destination = base / f"{stamp}-{cluster['container']['name']}"
-    destination.mkdir(parents=True, exist_ok=False)
+    base.mkdir(parents=True, exist_ok=True)
+    destination = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=base))
 
     for node in started:
         name = container_name(cluster, node)
-        state = run_ssh(nodes, node, "docker", "inspect", name)
+        state = run_ssh(nodes, node, "docker", "inspect", "--format", EXIT_STATE_FORMAT, name)
         logs = remote_shell(
             nodes,
             node,
@@ -878,7 +1034,9 @@ def preserve_failed_start_logs(
             "\n[docker logs]\n"
             f"{logs.stdout}{logs.stderr}"
         )
-        (destination / f"{node['name']}.log").write_text(content, encoding="utf-8")
+        rank = int(node["rank"])
+        rank_report(rank, state, logs)
+        (destination / f"rank-{rank}.log").write_text(content, encoding="utf-8")
     return destination
 
 
@@ -1073,12 +1231,13 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         print(f"ERROR: {refusal}", file=sys.stderr)
         return 1
 
-    # From here the profile is the one this site can serve: without its glp block when a
-    # node lacks the steering file.
+    # From here the profile is the one this site can serve: without its glp block
+    # when a node lacks that optional artifact.
     cluster, glp_warnings = without_missing_glp(cluster, nodes)
     findings = [*glp_warnings, *start_findings(cluster, nodes, upstreams, allow_existing=args.replace,
                                                cluster_config=config_relative)]
     if not report_start_findings(findings, config_relative, sys.stderr):
+        record_operation_failure(args, "preflight")
         return 1
 
     backup_suffix = f"pre-{int(time.time())}"
@@ -1089,6 +1248,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
     def elapsed() -> str:
         return f"+{time.monotonic() - launch_began:.1f}s"
 
+    stage = "disarm"
     try:
         def stop_stale_memguard(node: dict) -> str | None:
             stop_memguard(cluster, nodes, node)
@@ -1103,6 +1263,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         if stale_errors:
             raise RuntimeError("; ".join(stale_errors))
         if args.replace:
+            stage = "replace"
             def replace(node: dict) -> tuple[str | None, str | None]:
                 """Stop and keep one node's old container; return (backup, error)."""
                 name = container_name(cluster, node)
@@ -1134,6 +1295,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             wait_for_memory_recovery(
                 cluster, nodes, [node for node in nodes["nodes"] if node["name"] in backups]
             )
+        stage = "launch"
         if defragment_before_start(cluster):
             defragment_buddy_memory(nodes, order)
         def launch_node(node: dict) -> tuple[dict | None, str | None, str | None]:
@@ -1148,7 +1310,10 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
             if result.returncode:
                 detail = result.stderr.strip() or result.stdout.strip()
-                return None, None, f"{node['name']}: launch failed: {detail}"
+                return None, None, (
+                    f"{node['name']} rank={node['rank']}: launch failed "
+                    f"(exit={result.returncode} {elapsed()}): {detail}"
+                )
             return (
                 node,
                 f"{node['name']}: launched {result.stdout.strip()} ({elapsed()})",
@@ -1170,19 +1335,26 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                     launch_errors.append(error)
             if launch_errors:
                 raise RuntimeError("; ".join(launch_errors))
+        stage = "readiness"
         wait_for_api(cluster, nodes)
         print(f"API ready at {elapsed()}", flush=True)
+        stage = "steady guard"
         start_memguards(cluster, nodes, "steady")
     except (RuntimeError, KeyboardInterrupt) as error:
         detail = str(error) if str(error) else "cluster start interrupted"
+        record_operation_failure(args, stage, detail)
         print(f"ERROR: {detail}", file=sys.stderr)
-        log_directory = preserve_failed_start_logs(
-            cluster, nodes, started, config_relative
-        )
-        if log_directory is not None:
+        try:
+            log_directory = preserve_failed_start_logs(cluster, nodes, started)
+            if log_directory is not None:
+                print(
+                    f"Private logs in {log_directory.relative_to(ROOT)}. "
+                    "Share only the spark report lines and a redacted description.",
+                    file=sys.stderr,
+                )
+        except Exception as capture_error:
             print(
-                f"preserved complete failed-start logs in "
-                f"{log_directory.relative_to(ROOT)}",
+                f"WARN: failed-start evidence incomplete ({type(capture_error).__name__})",
                 file=sys.stderr,
             )
         print("rolling back containers started by this command", file=sys.stderr)
@@ -1272,6 +1444,284 @@ def command_cluster_stop(args: argparse.Namespace) -> int:
     return int(failed)
 
 
+def local_boot_id() -> str | None:
+    path = Path("/proc/sys/kernel/random/boot_id")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def local_host_aliases() -> set[str]:
+    aliases = set()
+    for raw in (socket.gethostname(), socket.getfqdn()):
+        cleaned = raw.strip().lower()
+        if cleaned:
+            aliases.add(cleaned)
+            aliases.add(cleaned.split(".", 1)[0])
+    return aliases
+
+
+def reboot_node_survey_script(cluster: dict) -> str:
+    return "\n".join([
+        'printf "boot_id=%s\\n" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"',
+        f"names=$({serving_containers_command(cluster)} 2>&1); status=$?",
+        'printf "containers_rc=%s\\ncontainers=%s\\n" "$status" "$(printf \'%s\' "$names" | tr \'\\n\' \' \')"',
+        REBOOT_THERMAL_FAN_QUERY,
+    ]) + "\n"
+
+
+def parse_reboot_node_survey(text: str) -> dict:
+    fields: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        key, sep, value = raw_line.strip().partition("=")
+        if sep:
+            fields[key] = value.strip()
+    boot_id = fields.get("boot_id") or None
+    rc_raw = fields.get("containers_rc", "")
+    running: list[tuple[str, str | None]] | None = None
+    docker_error: str | None = None
+    if rc_raw == "0":
+        raw_containers = fields.get("containers", "")
+        running = [
+            (cname, profile or None)
+            for cname, _, profile in (item.partition("=") for item in raw_containers.split())
+            if cname
+        ]
+    else:
+        docker_error = fields.get("containers") or f"docker ps exited {rc_raw or '?'}"
+    return {
+        "boot_id": boot_id,
+        "running": running,
+        "docker_error": docker_error,
+        "thermal_fan": parse_reboot_thermal_fan(text),
+    }
+
+
+def survey_reboot_nodes(cluster: dict, nodes: dict) -> list[tuple[dict | None, str | None]]:
+    script = reboot_node_survey_script(cluster)
+
+    def one(node: dict) -> tuple[dict | None, str | None]:
+        result = remote_shell(nodes, node, script)
+        if result.returncode == 255:
+            return None, f"unreachable: {result.stderr.strip() or 'SSH failed'}"
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+            return None, f"cannot inspect node: {detail}"
+        return parse_reboot_node_survey(result.stdout), None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
+        return list(pool.map(one, nodes["nodes"]))
+
+
+def wait_for_rebooted_nodes(
+    nodes: dict,
+    targets: list[dict],
+    previous_boot_ids: dict[str, str],
+    timeout_s: float,
+    *,
+    poll_s: float = 5.0,
+) -> dict[str, str]:
+    """Wait until every target reports a new boot_id, Docker readiness and GPU visibility."""
+    began = time.monotonic()
+    deadline = began + timeout_s
+    probe = (
+        'bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || exit 1; '
+        '[ -n "$bid" ] || exit 1; '
+        'docker info >/dev/null 2>&1 || exit 2; '
+        'nvidia-smi -L >/dev/null 2>&1 || exit 3; '
+        'printf "%s\\n" "$bid"'
+    )
+    recovered: dict[str, str] = {}
+    pending = list(targets)
+    while pending:
+        still: list[dict] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(pending)) as pool:
+            results = list(pool.map(lambda node: run_ssh(nodes, node, "sh", "-c", probe), pending))
+        for node, result in zip(pending, results):
+            new_id = result.stdout.strip() if result.returncode == 0 else ""
+            if new_id and new_id != previous_boot_ids[node["name"]]:
+                recovered[node["name"]] = new_id
+                elapsed = round(time.monotonic() - began, 1)
+                print(f"{node['name']}: booted ({new_id[:8]}, Docker and GPU ready in {elapsed:g} s)", flush=True)
+            else:
+                still.append(node)
+        pending = still
+        if not pending:
+            return recovered
+        if time.monotonic() >= deadline:
+            waiting = ", ".join(node["name"] for node in pending)
+            raise RuntimeError(f"timed out after {timeout_s:g} s waiting for rebooted nodes: {waiting}")
+        time.sleep(poll_s)
+    return recovered
+
+
+def command_cluster_reboot(args: argparse.Namespace) -> int:
+    require_named_profile(args)
+    cluster, nodes, _ = configuration(args)
+    _, config_relative = cluster_config_path(args)
+    fan_control = fan_control_enabled(cluster)
+    name = cluster["container"]["name"]
+    order = deployment_order(nodes)
+    covered = engine_shape(expected_command(cluster, head_node(nodes)))["nodes"]
+
+    refusals: list[str] = []
+    try:
+        live = live_engine(cluster, nodes)
+        live_text = describe_live(live)
+        if live and live["running"] and live["shape"]["nodes"] != covered:
+            refusals.append(
+                f"the running engine spans {live['shape']['nodes']} nodes and this profile covers "
+                f"{covered}; stopping or rebooting only these would leave the rest on a broken engine. "
+                f"Stop it with its own profile first: {stop_own_profile(live)}"
+            )
+    except RuntimeError as error:
+        live = None
+        live_text = str(error)
+        refusals.append(str(error))
+
+    surveys = survey_reboot_nodes(cluster, nodes)
+    host_boot_id = local_boot_id()
+    host_names = local_host_aliases()
+    thermal_summaries: list[str] = []
+    engines: dict[tuple[str, str | None], list[str]] = {}
+    boot_ids: dict[str, str] = {}
+
+    for node, (found, problem) in zip(nodes["nodes"], surveys):
+        if node["name"].lower() in host_names:
+            refusals.append(
+                f"this command runs from an off-cluster host (such as the laptop), not on target node {node['name']}"
+            )
+        if problem or found is None:
+            thermal_summaries.append(f"{node['name']} unreachable")
+            refusals.append(f"{node['name']}: {problem or 'unreachable'}; a reboot covers every configured node or none")
+            continue
+        if host_boot_id and found["boot_id"] == host_boot_id:
+            refusals.append(
+                f"this command runs from an off-cluster host (such as the laptop), not on target node {node['name']}"
+            )
+        if not found["boot_id"]:
+            refusals.append(f"{node['name']}: cannot read /proc/sys/kernel/random/boot_id")
+        else:
+            boot_ids[node["name"]] = found["boot_id"]
+        if found["thermal_fan"] is None:
+            thermal_summaries.append(f"{node['name']} thermal zones unreadable")
+            refusals.append(f"{node['name']}: cannot read thermal zones")
+        else:
+            thermal_summaries.append(
+                describe_reboot_thermal_fan(node["name"], found["thermal_fan"], fan_control=fan_control)
+            )
+        if found["running"] is None:
+            detail = docker_error_detail(node["name"], found["docker_error"] or "no container listing")
+            refusals.append(f"{node['name']}: cannot tell whether an engine is running: {detail}")
+        for engine in found["running"] or []:
+            engines.setdefault(engine, []).append(node["name"])
+
+    for (container, profile), where in engines.items():
+        if container != name:
+            refusals.append(
+                f"{container} is serving on {', '.join(where)}; stop it with its own profile before rebooting: "
+                f"{stop_own_profile({'profile': profile})}"
+            )
+        elif not args.stop:
+            refusals.append(
+                f"{container} is running on {', '.join(where)}; pass --stop to stop it before cooling and rebooting"
+            )
+
+    refusals = list(dict.fromkeys(refusals))
+    print(f"profile: {config_relative} on {', '.join(node['name'] for node in nodes['nodes'])}")
+    print(f"live:    {live_text}")
+    print(f"thermal: {', '.join(thermal_summaries)}")
+    print("reboot plan:")
+    if args.stop:
+        stop_verb = "stop and remove" if args.remove else "stop"
+        print(f"  every node: {stop_verb} exact container {name} and stop its memguard")
+    print(
+        f"  every node: cool below {args.cool_below:g} C, settle >= {args.cool_dwell:g} s, "
+        "and verify fans are in the low automatic state"
+    )
+    print(
+        f"  reboot in order ({', '.join(node['name'] for node in order)}) and wait up to "
+        f"{args.boot_timeout:g} s for a new boot_id, Docker and GPU readiness"
+    )
+    if not args.apply:
+        for refusal in refusals:
+            print(f"--apply would refuse: {refusal}")
+        print("plan only; pass --apply to cool and reboot the cluster")
+        return 0
+    if refusals:
+        for refusal in refusals:
+            print(f"ERROR: {refusal}", file=sys.stderr)
+        return 1
+
+    if args.stop:
+        def stop_for_reboot(node: dict) -> str | None:
+            guard = stop_memguard(cluster, nodes, node)
+            if memguard_is_active(cluster, nodes, node):
+                detail = guard.stderr.strip() or "unit remains active"
+                return f"{node['name']}: could not stop memguard: {detail}"
+            exists = run_ssh(nodes, node, "docker", "inspect", name)
+            if exists.returncode:
+                return None
+            stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
+            if stopped.returncode:
+                return f"{node['name']}: {stopped.stderr.strip() or f'could not stop {name}'}"
+            if args.remove:
+                removed = run_ssh(nodes, node, "docker", "rm", name)
+                if removed.returncode:
+                    return f"{node['name']}: {removed.stderr.strip() or f'could not remove {name}'}"
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
+            stop_errors = [err for err in pool.map(stop_for_reboot, nodes["nodes"]) if err]
+        if stop_errors:
+            for err in stop_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+        post_stop = survey_reboot_nodes(cluster, nodes)
+        still_serving = [
+            f"{node['name']} ({', '.join(c for c, _ in (found['running'] or []))})"
+            for node, (found, problem) in zip(nodes["nodes"], post_stop)
+            if problem or found is None or found["running"] is None or found["running"]
+        ]
+        if still_serving:
+            print(
+                f"ERROR: containers remain active or unverified after --stop: {', '.join(still_serving)}",
+                file=sys.stderr,
+            )
+            return 1
+
+    try:
+        cool_for_reboot(
+            nodes,
+            nodes["nodes"],
+            args.cool_below,
+            args.cool_timeout,
+            min_cool_s=args.cool_dwell,
+            fan_control=fan_control,
+        )
+    except RuntimeError as error:
+        print(f"ERROR: reboot cooling failed: {error}", file=sys.stderr)
+        return 1
+
+    for node in order:
+        triggered = run_ssh(nodes, node, "sh", "-c", "sync && sudo -n systemctl reboot")
+        if triggered.returncode not in (0, 255):
+            detail = (triggered.stderr or triggered.stdout).strip() or f"exit {triggered.returncode}"
+            print(f"ERROR: {node['name']}: reboot failed: {detail}", file=sys.stderr)
+            return 1
+        print(f"{node['name']}: reboot triggered (previous boot {boot_ids[node['name']][:8]})", flush=True)
+
+    try:
+        wait_for_rebooted_nodes(nodes, nodes["nodes"], boot_ids, args.boot_timeout)
+    except RuntimeError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print(f"all {len(nodes['nodes'])} nodes rebooted cleanly after cooldown")
+    return 0
+
+
 # The nodes' long-lived JIT caches: the directories the profile's environment names under
 # the container's cache mount. They outlive the image that filled them, so `cache status`
 # shows what each node holds and `cache clear` empties them on every node.
@@ -1330,26 +1780,67 @@ def cache_host_directory(cluster: dict, container_path: str) -> str:
     return str(PurePosixPath(cache_mount_source(cluster)) / below)
 
 
-def profile_caches(cluster: dict, caches: dict[str, tuple[str, ...]]) -> tuple[list[dict], list[str], list[str]]:
+MULTI_ROOT_CACHE_VARIABLES = frozenset({"TILELANG_CACHE_DIR"})
+
+
+def profile_caches(
+    cluster: dict,
+    caches: dict[str, tuple[str, ...]],
+    *,
+    include_read_only: bool = True,
+) -> tuple[list[dict], list[str], list[str]]:
     """The node directories of the named caches, as the profile's environment sets them:
     the directories, a note for each cache the profile does not set, and each value the
-    path guard refuses."""
+    path guard refuses.
+
+    Variables in ``MULTI_ROOT_CACHE_VARIABLES`` (such as TileLang's ``TILELANG_CACHE_DIR``,
+    TileLang #3807) accept colon-separated roots where the first root is writable and
+    subsequent roots are read-only lookup directories. ``cache status`` inspects all roots;
+    ``cache clear`` passes ``include_read_only=False`` so read-only roots are never emptied."""
     environment = cluster.get("environment", {})
     directories, unset, refused = [], [], []
     for name, variables in caches.items():
-        values: dict[str, list[str]] = {}
+        # Preserve insertion order of (path, read_only) -> list of variable names
+        values: dict[str, tuple[list[str], bool]] = {}
+        any_set = False
         for variable in variables:
-            if environment.get(variable):
-                values.setdefault(str(environment[variable]), []).append(variable)
-        if not values:
+            raw = environment.get(variable)
+            if not raw:
+                continue
+            any_set = True
+            raw_str = str(raw)
+            if variable in MULTI_ROOT_CACHE_VARIABLES and ":" in raw_str:
+                parts = raw_str.split(":")
+                if any(not part for part in parts):
+                    refused.append(
+                        f"{name}: {variable}={raw_str}: multi-root cache path must not contain empty segments"
+                    )
+                    continue
+                entries = [(part, idx > 0) for idx, part in enumerate(parts)]
+            else:
+                entries = [(raw_str, False)]
+            for part, read_only in entries:
+                if read_only and not include_read_only:
+                    continue
+                if part in values:
+                    named, prev_ro = values[part]
+                    if variable not in named:
+                        named.append(variable)
+                    values[part] = (named, prev_ro and read_only)
+                else:
+                    values[part] = ([variable], read_only)
+        if not any_set:
             unset.append(f"{name}: the profile sets no {' or '.join(variables)}; skipped")
-        for value, named in values.items():
+        for value, (named, read_only) in values.items():
             try:
                 host = cache_host_directory(cluster, value)
             except ValueError as error:
                 refused.append(f"{name}: {', '.join(named)}={value}: {error}")
                 continue
-            directories.append({"name": name, "variables": named, "container": value, "host": host})
+            entry = {"name": name, "variables": named, "container": value, "host": host}
+            if read_only:
+                entry["read_only"] = True
+            directories.append(entry)
     return directories, unset, refused
 
 
@@ -1462,8 +1953,13 @@ def command_cache_status(args: argparse.Namespace) -> int:
     directories, unset, refused = profile_caches(cluster, {**JIT_CACHES, **JIT_CACHE_PARENT})
     print(f"profile: {config_relative} on {', '.join(node['name'] for node in nodes['nodes'])}")
     for directory in directories:
-        parent = " (shown only; cache clear does not empty it)" if directory["name"] in JIT_CACHE_PARENT else ""
-        print(f"{directory['name']}: {', '.join(directory['variables'])}={directory['container']}{parent}")
+        if directory["name"] in JIT_CACHE_PARENT:
+            note = " (shown only; cache clear does not empty it)"
+        elif directory.get("read_only"):
+            note = " (read-only lookup root; cache clear does not empty it)"
+        else:
+            note = ""
+        print(f"{directory['name']}: {', '.join(directory['variables'])}={directory['container']}{note}")
     for note in unset:
         print(note)
     for problem in refused:
@@ -1525,7 +2021,9 @@ def command_cache_clear(args: argparse.Namespace) -> int:
     cluster, nodes, _ = configuration(args)
     _, config_relative = cluster_config_path(args)
     selected = list(dict.fromkeys(getattr(args, "only", None) or JIT_CACHES))
-    directories, unset, refused = profile_caches(cluster, {name: JIT_CACHES[name] for name in selected})
+    directories, unset, refused = profile_caches(
+        cluster, {name: JIT_CACHES[name] for name in selected}, include_read_only=False
+    )
     print(f"profile: {config_relative} on {', '.join(node['name'] for node in nodes['nodes'])}")
     for note in unset:
         print(note)

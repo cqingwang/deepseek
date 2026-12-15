@@ -206,15 +206,23 @@ def tree_digest(root: Path) -> str:
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
-        if ".git" in relative.parts or "__pycache__" in relative.parts:
+        if (
+            ".git" in relative.parts
+            or "__pycache__" in relative.parts
+            or ".pytest_cache" in relative.parts
+            or ".DS_Store" in relative.parts
+            or "build" in relative.parts
+            or any(part.endswith(".egg-info") for part in relative.parts)
+        ):
             continue
         digest.update(str(relative).encode())
         if path.is_symlink():
             digest.update(b"L")
             digest.update(path.readlink().as_posix().encode())
         elif path.is_file():
+            mode = 0o755 if (path.stat().st_mode & 0o111) else 0o644
             digest.update(b"F")
-            digest.update(oct(path.stat().st_mode & 0o777).encode())
+            digest.update(oct(mode).encode())
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     digest.update(chunk)
@@ -293,13 +301,11 @@ BUILD_ROOT = ROOT / ".work/build"
 # directories are re-prepared.
 BUILD_LAYOUT = 2
 BUILD_PROJECTS = ("vllm", "nccl")
-# Built while the lock lists it: B12X, which spark-ds41f-1025's lock and earlier
-# ones list. A lock without it builds an image without B12X (the TileLang runtime
-# on Dockerfile stage runtime-core).
-LEGACY_BUILD_PROJECTS = ("b12x",)
-# Built only when the lock lists them (the TileLang kernel backend); each adds
-# its own <name>-source context.
-OPTIONAL_BUILD_PROJECTS = ("tilelang", "tile_kernels")
+# Built only when the lock lists it (the TileLang kernel backend); it adds its
+# own <name>-source context. A lock written before TileKernels left the build
+# may still list `tile_kernels`: that entry records what its image contains and
+# is not built (kernel_backend.RETIRED_SOURCES).
+OPTIONAL_BUILD_PROJECTS = ("tilelang",)
 # Built when the lock lists it, independently: sparknet's one-shot RoCE
 # collectives, installed on the TileLang runtime.
 INDEPENDENT_BUILD_PROJECTS = ("sparknet",)
@@ -336,7 +342,7 @@ TORCH_LINE = re.compile(
 NCCL_VERSION_CODE = 23007
 NCCL_TAG = re.compile(r"^refs/tags/v(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)-[0-9]+$")
 # The projects a lock may list or leave out, each with a <name>-source context.
-LISTED_BUILD_PROJECTS = (*LEGACY_BUILD_PROJECTS, *OPTIONAL_BUILD_PROJECTS, *INDEPENDENT_BUILD_PROJECTS)
+LISTED_BUILD_PROJECTS = (*OPTIONAL_BUILD_PROJECTS, *INDEPENDENT_BUILD_PROJECTS)
 # git am with a fixed committer and committer date reproduces the recorded
 # patch heads byte for byte.
 PATCH_COMMITTER = ("Christopher Owen", "3221756+christopherowen@users.noreply.github.com")
@@ -356,50 +362,40 @@ import torch
 
 assert torch.cuda.is_available()
 print("device", torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
-import vllm.distributed.device_communicators.b12x_roce_all_reduce  # noqa: F401
 import vllm.models.deepseek_v4_1.nvidia.dspark  # noqa: F401
 import vllm.models.deepseek_v4_1.nvidia.model  # noqa: F401
 import vllm.models.deepseek_v4_1.nvidia.vl_model  # noqa: F401
-import vllm.v1.attention.backends.mla.b12x_mla_sparse  # noqa: F401
 from vllm.models.deepseek_v41 import DeepseekV41ForCausalLM
 
 print("DS4.1 SM12x class:", DeepseekV41ForCausalLM.__module__)
 assert DeepseekV41ForCausalLM.__module__.startswith("vllm.models.deepseek_v4_1")
 print("GPU import smoke passed")
 """
-# A TileLang-only vLLM series (kernel_backend.TILELANG_ONLY) deletes B12X's RoCE
-# collectives with the kernel-family switch.
-B12X_ROCE_IMPORT = "import vllm.distributed.device_communicators.b12x_roce_all_reduce  # noqa: F401\n"
-B12X_MLA_IMPORT = "import vllm.v1.attention.backends.mla.b12x_mla_sparse  # noqa: F401\n"
-# An image whose lock does not list B12X: the package must be absent, and every DS4.1
-# module imports without it and loads no B12X module. (It named one module,
-# tilelang.vocab_pack, which no B12X-free series has: candidate-55's #1096 moves the
-# packed head off B12X in place.)
-WITHOUT_B12X_SMOKE = """\
-import importlib
-import importlib.util
-import pkgutil
-import sys
 
-assert importlib.util.find_spec("b12x") is None, "B12X is installed"
+ISOLATION_SMOKE = """\
+import importlib
+import pkgutil
+
 import vllm.models.deepseek_v4_1 as dsv41
 
 names = sorted(info.name for info in pkgutil.walk_packages(dsv41.__path__, dsv41.__name__ + "."))
 for name in names:
     importlib.import_module(name)
-loaded = sorted(name for name in sys.modules if name == "b12x" or name.startswith("b12x."))
-assert not loaded, loaded
-print(f"B12X is not installed; the {len(names)} DS4.1 modules import without it")
+print(f"the {len(names)} DS4.1 modules import cleanly")
 """
 
 
 def build_projects(sources: dict) -> tuple[str, ...]:
-    """The required projects, then each the lock or inputs list (B12X, TileLang, sparknet)."""
+    """The required projects, then each listed optional project (TileLang, sparknet)."""
     return BUILD_PROJECTS + tuple(name for name in LISTED_BUILD_PROJECTS if name in sources)
 
 
 def build_contexts(inputs: dict) -> tuple[str, ...]:
-    contexts = BUILD_CONTEXTS + tuple(f"{name}-source" for name in LISTED_BUILD_PROJECTS if name in inputs)
+    if "spark_ds41" in inputs and inputs.get("vllm", {}).get("prebuilt_native"):
+        base: tuple[str, ...] = ("vllm-source", "nccl-source", "vllm-deletions", "spark_ds41-source")
+    else:
+        base = BUILD_CONTEXTS + (("spark_ds41-source",) if "spark_ds41" in inputs else ())
+    contexts = base + tuple(f"{name}-source" for name in LISTED_BUILD_PROJECTS if name in inputs)
     contexts += (CUDA_TOOLKIT_CONTEXT,) if "cuda_toolkit" in inputs else ()
     return contexts + ((TORCH_CONTEXT,) if "torch" in inputs else ())
 
@@ -546,15 +542,13 @@ def nccl_version_code(inputs: dict) -> int:
     return int(match["major"]) * 10000 + int(match["minor"]) * 100 + int(match["patch"])
 
 
-def runtime_stage(inputs: dict) -> str | None:
-    """The Dockerfile stage the image ends with; None keeps the B12X runtime."""
-    if "b12x" not in inputs and "tilelang" not in inputs:
-        raise SystemExit("an image without B12X is the TileLang runtime; the lock must list the TileLang sources")
+def runtime_stage(inputs: dict) -> str:
+    """The Dockerfile stage the image ends with."""
+    if "tilelang" not in inputs:
+        raise SystemExit("the runtime image requires the TileLang sources in its upstreams lock")
     if "sparknet" in inputs:
-        if "tilelang" not in inputs:
-            raise SystemExit("sparknet is installed on the TileLang runtime; the lock must list the TileLang sources")
         return "runtime-tilelang-sparknet"
-    return "runtime-tilelang" if "tilelang" in inputs else None
+    return "runtime-tilelang"
 
 
 def final_stage(cluster: dict, stage: str | None) -> str | None:
@@ -571,10 +565,11 @@ def final_stage(cluster: dict, stage: str | None) -> str | None:
 
 
 def tilelang_base_stage(inputs: dict) -> str:
-    """The Dockerfile stage the TileLang runtime builds on: B12X's while the lock lists it,
-    else runtime-core (re-wired for the lock's CUDA toolkit when it lists one)."""
-    if "b12x" in inputs:
-        return "runtime"
+    """The Dockerfile stage the TileLang runtime builds on: runtime-core-canonical
+    when the lock uses spark_ds41 on a native CUDA/prebuilt vLLM base, else
+    runtime-core (re-wired for the lock's CUDA toolkit when it lists one)."""
+    if "spark_ds41" in inputs and inputs.get("vllm", {}).get("prebuilt_native"):
+        return "runtime-core-canonical"
     stages = cuda_stages(inputs)
     return "runtime-core" if stages is None else stages[1]
 
@@ -595,23 +590,58 @@ def missing_patches(source: dict) -> list[str]:
 
 
 def smoke_script(upstreams: dict) -> str:
-    """The GPU import smoke, extended for an image with the TileLang sources; for a lock
-    without B12X (a TileLang image), it imports no B12X module and checks B12X is absent."""
+    """The GPU import smoke for an image built from the lock's TileLang sources."""
     if "tilelang" not in upstreams["sources"]:
         return SMOKE_SCRIPT
     version = upstreams["sources"]["tilelang"]["version"]
     manifest = read_json(upstreams["source_manifest"])
     capabilities = manifest["vllm"].get("capabilities", [])
-    b12x = "b12x" in upstreams["sources"]
+    has_spark_ds41 = "spark_ds41" in upstreams["sources"]
+    if has_spark_ds41:
+        spark_ver = upstreams["sources"]["spark_ds41"]["version"]
+        script = (
+            "import importlib\n"
+            "import importlib.metadata\n"
+            "import importlib.util\n"
+            "import pkgutil\n"
+            "import sys\n"
+            "import torch\n\n"
+            "assert torch.cuda.is_available()\n"
+            'print("device", torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))\n'
+            f'assert importlib.metadata.version("spark-ds41") == {spark_ver!r}\n'
+            "import spark_ds41\n"
+            "from vllm.models.deepseek_v41 import (\n"
+            "    DSparkDeepseekV4ForCausalLM,\n"
+            "    DeepseekV41ForCausalLM,\n"
+            ")\n"
+            "import spark_ds41.model.dspark  # noqa: F401\n"
+            "import spark_ds41.model.model  # noqa: F401\n"
+            "import spark_ds41.model.vl_model  # noqa: F401\n"
+            "import spark_ds41.tilelang  # noqa: F401\n\n"
+            'print("DS4.1 SM12x class:", DeepseekV41ForCausalLM.__module__)\n'
+            'print("DSpark SM12x class:", DSparkDeepseekV4ForCausalLM.__module__)\n'
+            'assert DeepseekV41ForCausalLM.__module__.startswith("spark_ds41.")\n'
+            'assert DSparkDeepseekV4ForCausalLM.__module__.startswith("spark_ds41.")\n'
+            'print("GPU import smoke passed")\n'
+            "import tilelang\n\n"
+            f'assert importlib.metadata.version("tilelang") == {version!r}, tilelang.__version__\n'
+            'print("TileLang", tilelang.__version__)\n'
+            'print("TileLang import smoke passed")\n'
+        )
+        if "sparknet" in upstreams["sources"]:
+            snet_ver = upstreams["sources"]["sparknet"]["version"]
+            script += (
+                "from sparknet.integration.vllm import SparknetOneShotAllReduce  # noqa: F401\n"
+                "from sparknet.oneshot._proxy import load\n\n"
+                f'assert importlib.metadata.version("dgx-spark-networking") == {snet_ver!r}\n'
+                'print("sparknet proxy ABI", load().roce_abi_version())\n'
+                'print("sparknet import smoke passed")\n'
+            )
+        return script
     script = SMOKE_SCRIPT
-    if kernel_backend.TILELANG_ONLY in capabilities or not b12x:
-        script = script.replace(B12X_ROCE_IMPORT, "")
-    if not b12x:
-        script = script.replace(B12X_MLA_IMPORT, "")
     script += (
         "import importlib.metadata\n\n"
-        "import tilelang\n"
-        "import tile_kernels  # noqa: F401\n\n"
+        "import tilelang\n\n"
         f"assert importlib.metadata.version(\"tilelang\") == {version!r}, tilelang.__version__\n"
         "print(\"TileLang\", tilelang.__version__)\n"
     )
@@ -627,8 +657,7 @@ def smoke_script(upstreams: dict) -> str:
             "print(\"sparknet proxy ABI\", load().roce_abi_version())\n"
             "print(\"sparknet import smoke passed\")\n"
         )
-    if not b12x:
-        script += WITHOUT_B12X_SMOKE
+    script += ISOLATION_SMOKE
     return script
 
 
@@ -812,6 +841,16 @@ def sync_lock_and_arms(
                 source[key] = record[key]
                 lock_changed = True
 
+    spark_ds41_tree = None
+    spark_ds41_source = upstreams.get("sources", {}).get("spark_ds41")
+    if isinstance(spark_ds41_source, dict) and spark_ds41_source.get("path"):
+        spark_ds41_path = ROOT / spark_ds41_source["path"]
+        if spark_ds41_path.is_dir():
+            spark_ds41_tree = tree_digest(spark_ds41_path)
+            if "expected_tree" in spark_ds41_source and spark_ds41_source["expected_tree"] != spark_ds41_tree:
+                spark_ds41_source["expected_tree"] = spark_ds41_tree
+                lock_changed = True
+
     if manifest_changed:
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         updated.append(manifest_relative)
@@ -859,6 +898,9 @@ def sync_lock_and_arms(
                 if tree and source_labels.get(labels, f"{name}.tree") not in (None, tree):
                     labels[source_labels.key(labels, f"{name}.tree")] = tree
                     arm_changed = True
+            if spark_ds41_tree and source_labels.get(labels, "spark_ds41.tree") not in (None, spark_ds41_tree):
+                labels[source_labels.key(labels, "spark_ds41.tree")] = spark_ds41_tree
+                arm_changed = True
         if isinstance(arm.get("notes"), str):
             new_notes = sync_arm_notes(arm["notes"], upstreams, manifest)
             if new_notes != arm["notes"]:
@@ -952,16 +994,27 @@ def build_inputs(upstreams: dict, parts: list[str] | None = None) -> dict:
     """
     manifest = read_json(upstreams["source_manifest"])
     sources = upstreams["sources"]
-    listed = [name for name in OPTIONAL_BUILD_PROJECTS if name in sources]
-    if listed and len(listed) != len(OPTIONAL_BUILD_PROJECTS):
-        raise SystemExit(f"{' and '.join(OPTIONAL_BUILD_PROJECTS)} are built together; the lock lists only {listed[0]}")
     base = sources["vllm_base_image"]
-    inputs = {
+    prebuilt_native = bool(sources["vllm"].get("prebuilt_native"))
+    inputs: dict = {
         "base_image": f"{base['upstream']}@{base['recorded_base_digest']}",
         "base_source_revision": base["source_revision"],
-        "cutlass": {key: sources["cutlass"][key] for key in ("upstream", "revision", "release_tag")},
-        "cutlass_dsl_wheels": expected_wheel_hashes(),
     }
+    if not prebuilt_native:
+        inputs["cutlass"] = {
+            key: sources["cutlass"][key] for key in ("upstream", "revision", "release_tag")
+        }
+        inputs["cutlass_dsl_wheels"] = expected_wheel_hashes()
+    if "spark_ds41" in sources:
+        pkg = sources["spark_ds41"]
+        pkg_path = ROOT / pkg["path"]
+        if not pkg_path.is_dir():
+            raise SystemExit(f"spark_ds41: missing local package directory {pkg['path']}")
+        inputs["spark_ds41"] = {
+            "path": pkg["path"],
+            "version": pkg["version"],
+            "expected_tree": tree_digest(pkg_path),
+        }
     for name in build_projects(sources):
         source = sources[name]
         missing = missing_patches(source)
@@ -1010,6 +1063,8 @@ def build_inputs(upstreams: dict, parts: list[str] | None = None) -> dict:
             inputs[name]["submodules"] = record["submodules"]
     if sources["vllm"].get("canonical_base"):
         inputs["vllm"]["canonical_upstream"] = sources["vllm"]["canonical_base"]["upstream"]
+    if prebuilt_native:
+        inputs["vllm"]["prebuilt_native"] = True
     # Only a lock that lists a CUDA toolkit records one, so every other lock keeps its
     # inputs and its build directory.
     toolkit_problems = cuda_toolkit_problems(sources)
@@ -1034,11 +1089,9 @@ def build_inputs(upstreams: dict, parts: list[str] | None = None) -> dict:
 
 
 def build_directory(inputs: dict) -> Path:
-    """One directory per set of build inputs: same lock, same directory (a lock that
-    lists B12X keeps the name it always had)."""
+    """One directory per set of build inputs: same lock, same directory."""
     digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-    b12x = f"-b12x-{inputs['b12x']['revision'][:12]}" if "b12x" in inputs else ""
-    return BUILD_ROOT / f"vllm-{inputs['vllm']['revision'][:12]}{b12x}-{digest[:8]}"
+    return BUILD_ROOT / f"vllm-{inputs['vllm']['revision'][:12]}-{digest[:8]}"
 
 
 def project_problems(source: Path, record: dict) -> list[str]:
@@ -1313,7 +1366,10 @@ def export_source(source: Path, destination: Path) -> None:
     temporary = destination.with_name(f".{destination.name}.export")
     shutil.rmtree(temporary, ignore_errors=True)
     shutil.copytree(
-        source, temporary, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__")
+        source,
+        temporary,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "build", "*.egg-info"),
     )
     replace_directory(temporary, destination)
 
@@ -1366,12 +1422,13 @@ def build_problems(directory: Path, inputs: dict) -> list[str]:
             problems.append(f"{name}: context changed since it was prepared")
     if sorted(record.get("contexts", {})) != sorted(build_contexts(inputs)):
         problems.append("inputs.json does not record every build context")
-    problems.extend(wheel_problems(directory / "context/cutlass-dsl-wheels"))
+    if "cutlass_dsl_wheels" in inputs:
+        problems.extend(wheel_problems(directory / "context/cutlass-dsl-wheels"))
     if "cuda_toolkit" in inputs:
         problems.extend(cuda_deb_problems(directory / "context" / CUDA_TOOLKIT_CONTEXT, inputs))
     if "torch" in inputs:
         problems.extend(torch_wheel_problems(directory / "context" / TORCH_CONTEXT, inputs))
-    if not (directory / "context/cutlass-source/include/cutlass/cutlass.h").is_file():
+    if "cutlass" in inputs and not (directory / "context/cutlass-source/include/cutlass/cutlass.h").is_file():
         problems.append("cutlass-source: include/cutlass/cutlass.h is missing")
     return problems
 
@@ -1400,7 +1457,12 @@ def command_build_prepare(args: argparse.Namespace) -> int:
             return 1
     directory = build_directory(inputs)
     toolkit_part = tuple(part for part in ("cuda_toolkit", "torch") if part in inputs)
-    parts = parts or [*BUILD_PARTS, *build_projects(inputs), *toolkit_part]
+    default_parts = tuple(
+        part for part in BUILD_PARTS
+        if (part != "cutlass" or "cutlass" in inputs)
+        and (part != "wheels" or "cutlass_dsl_wheels" in inputs)
+    )
+    parts = parts or [*default_parts, *build_projects(inputs), *toolkit_part]
     if not args.only and not build_problems(directory, inputs):
         print(f"build inputs ready: {directory.relative_to(ROOT)}")
         return 0
@@ -1410,9 +1472,9 @@ def command_build_prepare(args: argparse.Namespace) -> int:
     for name in build_projects(inputs):
         if name in parts:
             prepare_project(directory, name, inputs[name])
-    if "cutlass" in parts:
+    if "cutlass" in parts and "cutlass" in inputs:
         prepare_cutlass(directory, inputs["cutlass"])
-    if "wheels" in parts:
+    if "wheels" in parts and "cutlass_dsl_wheels" in inputs:
         prepare_wheels(directory, upstreams)
     if "cuda_toolkit" in parts:
         prepare_cuda_toolkit(directory, inputs)
@@ -1422,8 +1484,11 @@ def command_build_prepare(args: argparse.Namespace) -> int:
         print("partial preparation; run bin/spark build prepare for the complete inputs")
         return 0
     context = directory / "context"
-    for name in (*build_projects(inputs), "cutlass"):
+    export_names = (*build_projects(inputs), *(("cutlass",) if "cutlass" in inputs else ()))
+    for name in export_names:
         export_source(directory / "src" / name, context / f"{name}-source")
+    if "spark_ds41" in inputs:
+        export_source(ROOT / inputs["spark_ds41"]["path"], context / "spark_ds41-source")
     deleted = vllm_deletions(directory, inputs)
     deletions = context / "vllm-deletions"
     deletions.mkdir(exist_ok=True)
@@ -1643,6 +1708,9 @@ def command_build_image(args: argparse.Namespace) -> int:
             })
             if "version" in record:
                 build_args[f"{prefix}_VERSION"] = record["version"]
+        if "spark_ds41" in inputs:
+            build_args["SPARK_DS41_TREE"] = inputs["spark_ds41"]["expected_tree"]
+            build_args["SPARK_DS41_VERSION"] = inputs["spark_ds41"]["version"]
         toolkit_stages = cuda_stages(inputs)
         if toolkit_stages is not None:
             build_args.update(CUDA_STAGE=toolkit_stages[0], RUNTIME_CORE_STAGE=toolkit_stages[1])
@@ -1689,6 +1757,10 @@ def command_build_image(args: argparse.Namespace) -> int:
         label = source_labels.get(image["labels"], f"{name}.tree")
         if label != inputs[name]["expected_tree"]:
             raise SystemExit(f"{tag}: label {source_labels.key(image['labels'], f'{name}.tree')} is {label!r}")
+    if "spark_ds41" in inputs:
+        label = source_labels.get(image["labels"], "spark_ds41.tree")
+        if label != inputs["spark_ds41"]["expected_tree"]:
+            raise SystemExit(f"{tag}: label {source_labels.key(image['labels'], 'spark_ds41.tree')} is {label!r}")
     toolkit_label = source_labels.get(image["labels"], "cuda.version")
     if toolkit_label != inputs.get("cuda_toolkit", {}).get("version"):
         raise SystemExit(f"{tag}: label {source_labels.PREFIX}cuda.version is {toolkit_label!r}")
@@ -1732,22 +1804,27 @@ def command_build_distribute(args: argparse.Namespace) -> int:
     cluster, nodes, _ = configuration(args)
     tag = getattr(args, "tag", None) or cluster["container"]["image"]
     if not args.apply:
-        for node in nodes["nodes"]:
-            if not node.get("head"):
-                target = transfer_target(nodes, node)
-                print(f"docker save {shlex.quote(tag)} | ssh {shlex.quote(target)} docker load")
+        aliases = local_host_aliases()
+        for node in image_transfer_order(nodes, nodes["nodes"]):
+            if node["name"].lower() in aliases:
+                continue
+            relay = image_relay(nodes, node)
+            source = f"on {relay['name']} after image verification: " if relay else ""
+            target = transfer_target(nodes, node)
+            print(f"{source}docker save {shlex.quote(tag)} | ssh {shlex.quote(target)} docker load")
         print("plan only; pass --apply to distribute the image")
         return 0
     _, config_relative = cluster_config_path(args)
     identity, problem, differ = image_copies(cluster, nodes, config_relative, tag)
     if problem:
         raise SystemExit(problem)
-    for node in nodes["nodes"]:
+    for node in image_transfer_order(nodes, nodes["nodes"]):
         if node not in differ:
             print(f"{node['name']}: {tag} is already present", flush=True)
             continue
         failure = load_image(nodes, node, tag, identity)
         if failure:
+            record_operation_failure(args, "image transfer", failure, node)
             raise SystemExit(failure)
         print(f"{node['name']}: loaded {tag}", flush=True)
     return 0

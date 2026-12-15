@@ -1,13 +1,13 @@
 # Single-node and switchless deployments (one to four Sparks)
 
-The deployment tools accept one to four Sparks without a switch (`one GPU and one TP rank per node`), all as shapes of one recipe,
-[config/cluster.json](../config/cluster.json): `tp1` (single-node `local` executor, `262,144` context, `4` sequences, `8.00 GiB` KV), `tp2-direct` (two Sparks cabled directly over ConnectX-7, `262,144` context, `4` sequences, `8.00 GiB` KV, using the zero-copy `io_uring` expert slot cache and RM carve-out), `tp3-triangle-4k` (stock `4 KiB` pages without Memory Saver, `262,144` context, `8` sequences, `2.20 GiB` KV), `tp3-triangle` (`1,048,576` context, `8` sequences, `4.90625 GiB` KV), and `tp4-ring` for the four-node ring (`1,048,576` context, `32` sequences, `16.50 GiB` KV), each with the TileLang kernel family and sparknet's
+The deployment tools accept one to four Sparks without a switch, all as shapes of one recipe,
+[config/cluster.json](../config/cluster.json): `tp1` (single-node `local` executor, `262,144` context, `4` sequences, `3.00 GiB` KV, unified `GlobalExpertSlotPool` + graphed DSpark offload), `tp2-direct` (two Sparks cabled directly over ConnectX-7, `262,144` context, `4` sequences, `3.00 GiB` KV, using the zero-copy `io_uring` `GlobalExpertSlotPool` and RM carve-out), `tp3-triangle-4k` (stock `4 KiB` pages without Memory Saver, `262,144` context, `8` sequences, `2.20 GiB` KV), `tp3-triangle` (`1,048,576` context, `16` sequences, `4.90625 GiB` KV), `tp4-ring` for the four-node ring (`1,048,576` context, `32` sequences, `16.50 GiB` KV), and `pp2-tp2-ring` (`PP=2, TP=2` over the four-node ring, `1,048,576` context, `32` sequences, `24.00 GiB` KV), each with the TileLang kernel family and sparknet's
 one-shot collectives ([r6 record](../experiments/2026-10-05-tilelang-r6/README.md)).
 The site names its cabling with `bin/spark site shape NAME --apply`. The
 `tp4-ring` shape reads the site's ring map from `config/nodes-ring4.local.json`
 ([config/examples/nodes-ring4.json](../config/examples/nodes-ring4.json)); `tp2-direct` reads `config/nodes-direct2.local.json` ([config/examples/nodes-direct2.json](../config/examples/nodes-direct2.json)), and `tp1` reads `config/nodes-tp1.local.json` ([config/examples/nodes-tp1.json](../config/examples/nodes-tp1.json)).
 
-The history of the four-node path, measured with B12X: NCCL ring, RoCEnante CPU
+The early four-node hardware screen: NCCL ring, RoCEnante CPU
 relay and NIC forwarding pass the hardware collective probe on four connected
 Sparks. The relay plus four-channel NCCL candidate passes the main DS4.1
 serving screen, with about 23% faster prefill than the one-channel TP4 control.
@@ -18,7 +18,7 @@ Sustained-load cooling and full-context qualification remain open; see the
 [four-path comparison](../experiments/2026-10-02-mesh4-fourpaths/README.md).
 RoCEnante's transports (`rocenante-direct`, `rocenante-ring4` and
 `rocenante-mesh4`) are retired, with the mesh4 NIC tooling and `bin/spark
-tuning` (B12X's transport profiles); those records keep the commands they ran.
+tuning` (legacy transport profiles); those records keep the commands they ran.
 
 The [matched TP3–TP4 workload comparison](../experiments/2026-10-03-tp3-tp4-comparison/README.md)
 measures the four-node candidate against the historical three-node control.
@@ -38,7 +38,7 @@ peer-HCA map only chooses an interface for each neighbour; it does not relay
 through another host.
 
 Every configuration names its transport in `fabric.transport`. Configurations
-recorded before r6 have none: they ran B12X's `rocenante-direct`, which is
+recorded before r6 have none: they ran `rocenante-direct`, which is
 retired, and doctor refuses them.
 
 ## Configuration
@@ -50,6 +50,15 @@ Omitting it uses the git-ignored site file `config/nodes.json`, initialized from
 to each checkout alongside the default site file. All cluster operations, rendering,
 live checks and benchmarks resolve the same selected node map. No separate
 node-map command-line option needs forwarding to remote helpers.
+
+The optional `transfer_host` is a bulk-copy address on a link from the
+head. On a ring the opposite worker may have no such link or host alias.
+When building on a mapped worker, `cluster sync` and `build distribute`
+stage the image on the head first if a destination uses that head link
+and is outside the builder's peer map. The plan names the relay. The
+head's layers and runtime configuration must match the builder's before
+forwarding, and the receiving rank is checked after loading. Existing
+direct links and ordinary host names keep their current paths.
 
 Start with `config/examples/nodes-ring4.json`. Its management addresses are
 documentation addresses; replace them, the SSH user and interface names with
@@ -64,9 +73,9 @@ For each node:
 - `roce_subnets` records the IPv4 `/24` network for each local HCA. Each
   cable/stripe has its own subnet, present at exactly its two endpoints.
   Two PCIe-root interfaces on one cable use two separate subnets.
-- No GID slot is needed. NCCL with `NCCL_IB_GID_INDEX` unset and sparknet
-  0.5.0 take each HCA's one IPv4 RoCE v2 GID in its `roce_subnets` network,
-  wherever the kernel filed it (`cluster start` renders the subnets as
+- No GID slot is needed. NCCL with `NCCL_IB_GID_INDEX` unset, and sparknet
+  0.5.0 and later, take each HCA's one IPv4 RoCE v2 GID in its `roce_subnets`
+  network, wherever the kernel filed it (`cluster start` renders the subnets as
   `SPARKNET_ROCE_SUBNETS`). A configuration that pins a slot may move one
   node's slot with `roce_gid_index`; elsewhere the field is refused.
 
@@ -101,8 +110,8 @@ cable actually delivers RDMA packets. The collective probe checks communication.
 
 ## Why the NCCL settings matter
 
-The pinned NCCL source is
-[`73cf1122`](https://github.com/NVIDIA/nccl/tree/73cf112295c33aee2b895f329f592f2a9b4b0f97).
+The pinned NCCL source in `upstreams.lock.json` is `v2.32.3-1`
+([`12df1a11afad`](https://github.com/NVIDIA/nccl/tree/12df1a11afad322be5a204a2db890161cbf8131d), rebuilt for SM121 with switchless-ring patches; earlier pre-`1209` releases used `v2.30.7-1` / `73cf1122`).
 
 - `NCCL_ALGO=Ring` and ranks in cable order keep collective communication on
   neighbour edges. See `src/graph/connect.cc:connectRings`. The generated profile
