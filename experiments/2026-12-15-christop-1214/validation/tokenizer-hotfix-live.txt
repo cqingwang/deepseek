@@ -1,0 +1,26 @@
+Live christop-r0 tokenizer hotfix verification (2026-12-15T08:43Z / 16:43+08)
+Container: christop-r0 on spark-a, image spark-ds41f:o1215 sha256:f7c61d69...
+Mount: /opt/doc/spark/christop/site_patches/vllm/tokenizers/deepseek_v41.py -> /opt/spark-ds41f/candidate/vllm/vllm/tokenizers/deepseek_v41.py, RW=false (same mount on ranks 0..3)
+module /opt/spark-ds41f/candidate/vllm/vllm/tokenizers/deepseek_v41.py
+sha256 72921c077ce4cd40465698119cbfaeea26ffd824a9e471347c3c68748df80d5b
+tool_arguments_use_plain_text_pattern True
+tool_arguments_use_assistant_pattern False
+assistant_content_pattern_unchanged True
+running christop-r0 tokenizer hotfix OK
+
+--- live in-container tokenizer behavior (pinned test fixtures and real tokenizer implementation) ---
+arguments          token='<｜ref｜>'    special_encoded=False expected=False plain_text_preserved=True
+arguments_key      token='<｜ref｜>'    special_encoded=False expected=False plain_text_preserved=True
+double_encoded     token='<｜ref｜>'    special_encoded=False expected=False plain_text_preserved=True
+name               token='<｜ref｜>'    special_encoded=False expected=False plain_text_preserved=True
+assistant          token='<｜ref｜>'    special_encoded=True expected=True plain_text_preserved=True
+reasoning_content  token='<｜ref｜>'    special_encoded=True expected=True plain_text_preserved=True
+arguments          token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+arguments_key      token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+double_encoded     token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+name               token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+assistant          token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+reasoning_content  token='</think>'   special_encoded=False expected=False plain_text_preserved=True
+LIVE christop-r0 tokenizer behavior OK
+
+Protocol-level pytest matrix was also run in a one-shot o1215 container with the same hotfix file mounted over the image path: 30 passed, 104 deselected.

@@ -1,0 +1,67 @@
+{
+  "schema": "christop-release-tests-partial-evidence/1",
+  "date": "2026-12-15",
+  "image": "spark-ds41f:o1215",
+  "image_id": "sha256:f7c61d6938dc82d3e3fd2b4286fefa143c24162c8b417472257113689b9c5c17",
+  "official_check": {
+    "status": "FAIL",
+    "selected": 288,
+    "gate": 184,
+    "periodic": 0,
+    "excluded": 99,
+    "problems": 7,
+    "reason": "config declares 205 gate files but two declared files are absent from pinned tree; five actual package test files unclassified"
+  },
+  "official_gate_manifest": {
+    "status": "NOT_PRODUCED",
+    "reason": "same missing declared files"
+  },
+  "available_subset": {
+    "manifest": "available-gate-manifest.json",
+    "files": 203,
+    "derivation": "config/release-tests.json gate entries existing in pinned tree; not official unmodified manifest"
+  },
+  "in_image_run": {
+    "status": "PARTIAL_STOPPED_FOR_LIVE_HOTFIX_VERIFICATION",
+    "completed_chunks": [
+      "000",
+      "001",
+      "002",
+      "003",
+      "004",
+      "005",
+      "006",
+      "007"
+    ],
+    "planned_chunks": 21,
+    "interrupted_chunk": "008",
+    "cases": 4333,
+    "passed": 3628,
+    "skipped": 702,
+    "failed": 3,
+    "failures": [
+      {
+        "test": "tests/tokenizers_/test_deepseek_v41.py::test_reserved_tokens_in_text_are_plain_text[<｜ref｜>-arguments]",
+        "reason": "assert 1 == False; REF encoded special in tool-call arguments"
+      },
+      {
+        "test": "tests/tokenizers_/test_deepseek_v41.py::test_reserved_tokens_in_text_are_plain_text[<｜ref｜>-arguments_key]",
+        "reason": "same"
+      },
+      {
+        "test": "tests/tokenizers_/test_deepseek_v41.py::test_reserved_tokens_in_text_are_plain_text[<｜ref｜>-double_encoded]",
+        "reason": "same"
+      }
+    ]
+  },
+  "hotfix_verification": {
+    "patched_file_sha256": "72921c077ce4cd40465698119cbfaeea26ffd824a9e471347c3c68748df80d5b",
+    "targeted_matrix": "30 passed, 104 deselected",
+    "scope": "official non-deselected reserved-token matrix excluding deselected image/tool_reference cases",
+    "status": "GREEN"
+  },
+  "required_tests_not_yet_completed_in_this_partial_run": [
+    "tests/v1/core/test_repetition_detection.py (chunk17)",
+    "tests/v1/worker/test_gpu_thinking_budget.py (chunk19)"
+  ]
+}

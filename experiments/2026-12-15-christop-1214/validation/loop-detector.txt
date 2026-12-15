@@ -1,0 +1,4 @@
+1214 repetition detector OK on live christop-r0 after tokenizer hotfix
+positive: repeated [44,48]x12 and [1,2,3]x4 detected
+negative: varied 0..23 and partial [1,2,3,1,2,4] not flagged
+params: RepetitionDetectionParams(max_pattern_size=64, min_pattern_size=2, min_count=3)

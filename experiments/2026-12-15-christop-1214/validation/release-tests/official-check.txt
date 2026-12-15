@@ -1,0 +1,8 @@
+288 selected test files: {'gate': 184, 'periodic': 0, 'excluded': 99}; 7 problems
+  unclassified: packages/spark_ds41/tests/kernels/attention/test_deepseek_v41_candidate_blocks.py (spark_ds41 package)
+  unclassified: packages/spark_ds41/tests/test_cluster_features.py (spark_ds41 package)
+  unclassified: packages/spark_ds41/tests/v1/core/test_ced_prefix_restore.py (spark_ds41 package)
+  unclassified: packages/spark_ds41/tests/v1/core/test_ced_prefix_window.py (spark_ds41 package)
+  unclassified: packages/spark_ds41/tests/v1/worker/test_prompt_score_positions.py (spark_ds41 package)
+  gate file missing at HEAD: packages/spark_ds41/tests/models/test_deepseek_v4_1_loop.py
+  gate file missing at HEAD: packages/spark_ds41/tests/test_loop_endpoint.py

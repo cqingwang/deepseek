@@ -1,0 +1,12 @@
+{
+  "tag": "spark-ds41f:o1215",
+  "image_id": "sha256:f7c61d6938dc82d3e3fd2b4286fefa143c24162c8b417472257113689b9c5c17",
+  "deployment_commit": "767858eddca99f3ac8ffb6e91b7e9fdfe8898e8e",
+  "compile_jobs": 8,
+  "max_compile_jobs": null,
+  "nccl_compile_jobs": 4,
+  "smoke_cpu_limit": null,
+  "elapsed_seconds": 542,
+  "min_available_gib": 109.9,
+  "built_utc": "2026-12-15T07:30:25Z"
+}

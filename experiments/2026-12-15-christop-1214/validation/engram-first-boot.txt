@@ -1,0 +1,23 @@
+First formal christop_1214 production boot — Engram packed rows
+== rank 0 ==
+INFO 12-15 07:51:27 [engram.py:855] Engram packed rows layer=1 tp=4 rank=0 layout=264-v1 bytes=26214780928 written_bytes=26214780928 reused=False pack_s=12.121467 path=/cache/spark-ds41f/engram-264-v1/engram-layer1-tp4-rank0-60909181e38feb05.packed
+INFO 12-15 07:51:47 [engram.py:855] Engram packed rows layer=14 tp=4 rank=0 layout=264-v1 bytes=26215489536 written_bytes=26215489536 reused=False pack_s=19.143111 path=/cache/spark-ds41f/engram-264-v1/engram-layer14-tp4-rank0-9bc52abc0e5bc8b9.packed
+packed: engram-layer1-tp4-rank0-60909181e38feb05.packed(26214780928) engram-layer14-tp4-rank0-9bc52abc0e5bc8b9.packed(26215489536) 
+
+== rank 1 ==
+INFO 12-15 07:51:26 [engram.py:855] Engram packed rows layer=1 tp=4 rank=1 layout=264-v1 bytes=26214809600 written_bytes=26214809600 reused=False pack_s=11.555023 path=/cache/spark-ds41f/engram-264-v1/engram-layer1-tp4-rank1-8bc808d0dbb8fa68.packed
+INFO 12-15 07:51:38 [engram.py:855] Engram packed rows layer=14 tp=4 rank=1 layout=264-v1 bytes=26215530496 written_bytes=26215530496 reused=False pack_s=10.656252 path=/cache/spark-ds41f/engram-264-v1/engram-layer14-tp4-rank1-6d233183384ed2a2.packed
+packed: engram-layer1-tp4-rank1-8bc808d0dbb8fa68.packed(26214809600) engram-layer14-tp4-rank1-6d233183384ed2a2.packed(26215530496) 
+
+== rank 2 ==
+INFO 12-15 07:51:27 [engram.py:855] Engram packed rows layer=1 tp=4 rank=2 layout=264-v1 bytes=26214830080 written_bytes=26214830080 reused=False pack_s=11.246407 path=/cache/spark-ds41f/engram-264-v1/engram-layer1-tp4-rank2-af9ca251a7dd55b0.packed
+INFO 12-15 07:51:39 [engram.py:855] Engram packed rows layer=14 tp=4 rank=2 layout=264-v1 bytes=26215563264 written_bytes=26215563264 reused=False pack_s=10.999092 path=/cache/spark-ds41f/engram-264-v1/engram-layer14-tp4-rank2-eaf899ff3ce1a575.packed
+packed: engram-layer1-tp4-rank2-af9ca251a7dd55b0.packed(26214830080) engram-layer14-tp4-rank2-eaf899ff3ce1a575.packed(26215563264) 
+
+== rank 3 ==
+INFO 12-15 07:51:27 [engram.py:855] Engram packed rows layer=1 tp=4 rank=3 layout=264-v1 bytes=26214871040 written_bytes=26214871040 reused=False pack_s=11.286358 path=/cache/spark-ds41f/engram-264-v1/engram-layer1-tp4-rank3-b46db0b4846a2292.packed
+INFO 12-15 07:51:38 [engram.py:855] Engram packed rows layer=14 tp=4 rank=3 layout=264-v1 bytes=26215579648 written_bytes=26215579648 reused=False pack_s=10.788717 path=/cache/spark-ds41f/engram-264-v1/engram-layer14-tp4-rank3-bf474182fde813a5.packed
+packed: engram-layer1-tp4-rank3-b46db0b4846a2292.packed(26214871040) engram-layer14-tp4-rank3-bf474182fde813a5.packed(26215579648) 
+
+
+Checks: 8/8 rows reused=False, layout=264-v1; exactly 2 files per rank; old 1017 pack names pruned by spark_ds41.

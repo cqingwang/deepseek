@@ -1,0 +1,19 @@
+kernel: 7.0.0-1019-nvidia-64k, 65536-byte pages on all 1 nodes (the qualified kernel)
+GLP: glp.deepseek-v41-flash-1214-GLP-27-L11-37-a0.65.gguf with the pinned sha256 on spark-a
+WARN: recommend: install 64kb page kernel (spark-a) -> run: sudo scripts/install-64k-kernel
+WARN: recommend: stop hardware clock writes (spark-a) -> run: sudo scripts/configure-time-sync
+WARN: recommend: management port off wireless (spark-a) -> run: sudo nmcli radio wifi off
+WARN: recommend: put installed OS first in UEFI boot order (spark-a) -> run: efibootmgr && sudo efibootmgr --bootorder <ubuntu-entry>,<remaining-entries>
+ERROR: spark-a: the model snapshot is missing: /home/chan/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/snapshots/8108c1f477ea07125394e8be834696f6f9b13cfe; run `hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 8108c1f477ea07125394e8be834696f6f9b13cfe` on the node (docs/setup.md, Model)
+ERROR: spark-a: image tag 'spark-ds41f:o1215' differs
+ERROR: spark-a: vLLM command differs from promoted config
+ERROR: spark-a: GLOO_SOCKET_IFNAME='', expected 'wlP9s9'
+ERROR: spark-a: TP_SOCKET_IFNAME='', expected 'wlP9s9'
+ERROR: spark-a: NCCL_SOCKET_IFNAME='', expected 'wlP9s9'
+ERROR: spark-a: extra variable NCCL_IB_GID_INDEX='3'
+ERROR: spark-a: extra mount '/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1214:/models/DeepSeek-V4.1-Flash-1214:ro'
+ERROR: spark-a: missing mount '/home/chan/.cache/huggingface/hub:/hub:ro'
+ERROR: spark-b: SSH failed (ssh: connect to host 10.100.240.2 port 22: Connection timed out)
+ERROR: spark-c: SSH failed (Host key verification failed.)
+ERROR: spark-d: SSH failed (Host key verification failed.)
+spark report {"commit": "767858eddca9", "exit": 1, "live": true, "operation": "doctor", "profile": {"batch_tokens": 16384, "context": 1048576, "image": "spark-ds41f:1214", "kv_bytes": 17716740096, "nodes": 4, "sequences": 32, "shape": "tp4-ring", "spark_ds41_tree": "7ba33681207a", "tp": 4, "vllm_tree": "4b234236702c"}, "utc": "2026-12-15T08:06:49Z"}

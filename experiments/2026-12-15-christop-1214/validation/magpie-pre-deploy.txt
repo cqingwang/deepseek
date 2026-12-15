@@ -1,0 +1,8 @@
+Magpie pre-deploy provider state (192.168.2.3 gateway, read-only snapshot)
+Timestamp: 2026-12-15 (Asia/Shanghai), before deploy.sh stop/start
+
+DeepSeek: ENABLED
+spark: DISABLED (switched off)
+
+Observed desired window-protection state already in place: DeepSeek ENABLED, spark DISABLED.
+No provider was changed in this step; credentials intentionally omitted.
