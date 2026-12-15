@@ -147,23 +147,25 @@ class BenchIdentityGlpTest(unittest.TestCase):
 
 
 class SiteGlpDefaultsTest(unittest.TestCase):
-    def test_weightless_defaults_do_not_force_low_temperature_copying(self):
-        """DSH sends no temperature and inherits the weightless defaults.
+    def test_weightless_inherits_stock_generation_defaults_without_an_override(self):
+        """Keep one factory default for stock and weightless.
 
-        At 0.3/0.95 the model copied its previous tool call 5/5 times once the
-        history held one identical call (stock at 0.3 did the same); at 1.0 both
-        models produced distinct new calls. Keep the agent-facing alias at 1.0.
+        The vLLM weightless plugin returns the stock base_defaults unchanged when
+        WEIGHTLESS_STEER_GENERATION_DEFAULTS is absent. A separate 0.3/0.95 block
+        was the site's own drift and made self-copying deterministic in long
+        tool histories; do not reintroduce per-alias sampling defaults here.
         """
         cluster = json.loads((ROOT / "config/cluster.json").read_text(encoding="utf-8"))
+        self.assertEqual(cluster["glp"]["alpha"], 0.65)
+        self.assertNotIn("generation_defaults", cluster["glp"])
         resolved = recipe.resolve(cluster, "tp4-ring")
-        defaults = json.loads(resolved["environment"]["WEIGHTLESS_STEER_GENERATION_DEFAULTS"])
-        self.assertEqual(defaults, {"temperature": 1.0, "top_p": 0.95})
-        self.assertGreaterEqual(defaults["temperature"], 1.0)
+        self.assertNotIn("WEIGHTLESS_STEER_GENERATION_DEFAULTS", resolved["environment"])
+        self.assertEqual(cluster["generation_defaults"], {"temperature": 1.0, "top_p": 1.0})
+        at = resolved["serve_args"].index("--override-generation-config") + 1
+        self.assertEqual(json.loads(resolved["serve_args"][at]), cluster["generation_defaults"])
         template = (ROOT / ".env.christop.example").read_text(encoding="utf-8")
-        self.assertIn(
-            "WEIGHTLESS_STEER_GENERATION_DEFAULTS='{\"temperature\":1.0,\"top_p\":0.95}'",
-            template,
-        )
+        self.assertNotIn("WEIGHTLESS_STEER_GENERATION_DEFAULTS", template)
+        self.assertIn("WEIGHTLESS_STEER_ALPHA=0.65", template)
 
 
 class ToolGateScoringTest(unittest.TestCase):

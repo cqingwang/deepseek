@@ -30,11 +30,7 @@
     "revision": "4d8d09c267aa3c008faecc106bb912ae78eeb9a4",
     "file": "glp.deepseek-v41-flash-1214-GLP-27-L11-37-a0.65.gguf",
     "sha256": "d2a32d3f5f397003cea9d89ddafeb48cbc82a4f4b2a6fd0bff6d61ef0d875243",
-    "notes": "Native DeepSeek-V4.1-Flash-1214 GLP-27 spec-v3 vector (L11-37, alpha_default 0.65); qualified live on 4x DGX Spark tp4-ring. Served beside the unchanged stock name.",
-    "generation_defaults": {
-      "temperature": 1.0,
-      "top_p": 0.95
-    }
+    "notes": "Native DeepSeek-V4.1-Flash-1214 GLP-27 spec-v3 vector (L11-37, alpha_default 0.65); qualified live on 4x DGX Spark tp4-ring. Served beside the unchanged stock name and inherits the stock generation defaults; no separate weightless sampling defaults."
   },
   "container": {
     "name": "spark-ds41f",
