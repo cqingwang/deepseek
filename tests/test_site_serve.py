@@ -126,6 +126,35 @@ class SiteServeTest(unittest.TestCase):
         self.assertEqual(template["reasoning_effort"], 50)
         self.assertEqual(value(argv, "--api-key"), "deepseek")
 
+    def test_server_enables_repetition_detection_by_default(self):
+        """The 1214 image ships the detector opt-in (max_pattern_size=0).
+
+        The serving site must turn it on for stock and GLP/weightless requests
+        unless the client explicitly supplies its own repetition_detection.
+        """
+        argv = site_serve.render(self.base, params(), MODEL)
+        generation = json.loads(value(argv, "--override-generation-config"))
+        self.assertEqual(
+            generation["repetition_detection"],
+            {"max_pattern_size": 64, "min_pattern_size": 5, "min_count": 3},
+        )
+        self.assertEqual(generation["max_new_tokens"], 65536)
+        self.assertEqual(generation["thinking_token_budget"], 32768)
+
+    def test_existing_repetition_detection_override_is_not_clobbered(self):
+        explicit = {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "repetition_detection": {"max_pattern_size": 0, "min_pattern_size": 0, "min_count": 0},
+        }
+        base = list(self.base)
+        at = base.index("--override-generation-config")
+        base[at + 1] = json.dumps(explicit)
+        argv = site_serve.render(base, params(), MODEL)
+        generation = json.loads(value(argv, "--override-generation-config"))
+        self.assertEqual(generation["repetition_detection"]["max_pattern_size"], 0)
+        self.assertEqual(generation["max_new_tokens"], 65536)
+
     def test_default_glp_serves_stock_and_weightless(self):
         import spark_ds41f as spark
 

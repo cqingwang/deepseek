@@ -85,6 +85,17 @@ SITE_ENV_KEYS = (
     "NCCL_IB_GID_INDEX",
 )
 MODEL_MOUNT_TARGETS = ("/models", "/blobs", "/hub")
+# Built into the 1214 scheduler, but opt-in in the image (max_pattern_size=0).
+# Site requests that do not bring their own repetition_detection inherit these
+# limits: a pattern of 5..64 output tokens repeated 3 times stops that request
+# with finished_reason="repetition" instead of allowing runaway degeneration.
+# An explicit request-level repetition_detection (including max_pattern_size=0)
+# still wins, so controlled measurements can opt out.
+DEFAULT_REPETITION_DETECTION = {
+    "max_pattern_size": 64,
+    "min_pattern_size": 5,
+    "min_count": 3,
+}
 # Read-only site hotfixes layered over the official 1214 image. The release
 # image keeps its official source provenance; these versioned pure-Python files
 # are mounted only by this site's launcher until the fix is available upstream.
@@ -341,6 +352,7 @@ def render(
         "--override-generation-config", _value(argv, "--override-generation-config") or "{}")
     generation["max_new_tokens"] = max_new
     generation["thinking_token_budget"] = budget
+    generation.setdefault("repetition_detection", dict(DEFAULT_REPETITION_DETECTION))
 
     speculative = _json_object(
         "--speculative-config", _value(argv, "--speculative-config") or "{}")
