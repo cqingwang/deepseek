@@ -32,7 +32,7 @@
     "sha256": "d2a32d3f5f397003cea9d89ddafeb48cbc82a4f4b2a6fd0bff6d61ef0d875243",
     "notes": "Native DeepSeek-V4.1-Flash-1214 GLP-27 spec-v3 vector (L11-37, alpha_default 0.65); qualified live on 4x DGX Spark tp4-ring. Served beside the unchanged stock name.",
     "generation_defaults": {
-      "temperature": 0.3,
+      "temperature": 1.0,
       "top_p": 0.95
     }
   },

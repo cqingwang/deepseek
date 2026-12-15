@@ -146,6 +146,26 @@ class BenchIdentityGlpTest(unittest.TestCase):
         self.assertEqual(ident["glp"]["boot_lines"], [boot_line])
 
 
+class SiteGlpDefaultsTest(unittest.TestCase):
+    def test_weightless_defaults_do_not_force_low_temperature_copying(self):
+        """DSH sends no temperature and inherits the weightless defaults.
+
+        At 0.3/0.95 the model copied its previous tool call 5/5 times once the
+        history held one identical call (stock at 0.3 did the same); at 1.0 both
+        models produced distinct new calls. Keep the agent-facing alias at 1.0.
+        """
+        cluster = json.loads((ROOT / "config/cluster.json").read_text(encoding="utf-8"))
+        resolved = recipe.resolve(cluster, "tp4-ring")
+        defaults = json.loads(resolved["environment"]["WEIGHTLESS_STEER_GENERATION_DEFAULTS"])
+        self.assertEqual(defaults, {"temperature": 1.0, "top_p": 0.95})
+        self.assertGreaterEqual(defaults["temperature"], 1.0)
+        template = (ROOT / ".env.christop.example").read_text(encoding="utf-8")
+        self.assertIn(
+            "WEIGHTLESS_STEER_GENERATION_DEFAULTS='{\"temperature\":1.0,\"top_p\":0.95}'",
+            template,
+        )
+
+
 class ToolGateScoringTest(unittest.TestCase):
     def test_chat_requests_carry_the_site_bearer_token(self):
         class Response:
