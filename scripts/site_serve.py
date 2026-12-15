@@ -23,9 +23,9 @@ way the parent launcher does, without reading any other target's source:
 
 The KV pool is derived, not copied: ``required_kv_cache_bytes`` gives the
 smallest block-aligned pool for ``max_request`` concurrent requests at
-``max_token`` each, so eight streams keep the rest of the upstream pool for the
-host. ``rows = max_num_seqs x (1 + drafts)`` drives the CUDA-graph ladder and
-the long-prefill threshold.
+``max_token`` each, so the configured streams keep the rest of the upstream
+pool for the host. ``rows = max_num_seqs x (1 + drafts)`` drives the CUDA-graph
+ladder and the long-prefill threshold.
 
 Usage (stdin: one argv, whitespace-separated, as ``bin/spark render`` prints it):
 

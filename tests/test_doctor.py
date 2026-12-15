@@ -1830,8 +1830,9 @@ class ArtifactDownloadTest(unittest.TestCase):
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1017", downloaded[0][1])
         self.assertIn("msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5", downloaded[1][1])
 
-        # Without a ``glp`` block (config/cluster.json), only the configured 1214 snapshot is downloaded/verified.
-        self.assertNotIn("glp", base_stock)
+        # The promoted 1214 recipe now carries the default GLP block: both the
+        # configured 1214 snapshot and its pinned vector are downloaded/verified.
+        self.assertIn("glp", base_stock)
         downloaded.clear()
         state["model_ok"] = False
         state["glp_ok"] = False
@@ -1844,8 +1845,12 @@ class ArtifactDownloadTest(unittest.TestCase):
         ):
             problems = spark.download_pinned_artifacts(base_stock, single_node)
         self.assertEqual(problems, [])
-        self.assertEqual(len(downloaded), 1)
+        self.assertEqual(len(downloaded), 2)
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", downloaded[0][1])
+        self.assertIn(
+            "Mike7jaz/DeepSeek-V4.1-Flash-1214-abliterated-cyber-GLP-27-L11-37-a0.65",
+            downloaded[1][1],
+        )
 
     def test_run_node_hf_download_container_fallback_sets_hf_entrypoint(self) -> None:
         import subprocess

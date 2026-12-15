@@ -105,37 +105,37 @@ class CapacityTest(unittest.TestCase):
         rows_1120 = kv_capacity.report(RECIPE, MODEL, ["tp4-ring"], budget=16384)
         self.assertEqual(rows_1120["tp4-ring"]["reported_tokens"], 10_234_243)
 
-    def test_required_pool_for_eight_streams(self):
-        """The site asks for eight streams and keeps the rest of the upstream pool for
-        the host: 8 x a resident 1M context + the prompt in flight + the null block."""
+    def test_required_pool_for_six_streams(self):
+        """The site asks for six streams and keeps the rest of the upstream pool for
+        the host: 6 x a resident 1M context + the prompt in flight + the null block."""
         geo = kv_capacity.geometry(MODEL, block_size=256, drafts=5)
         sizing = {
             "max_model_len": 1_048_576,
             "max_num_batched_tokens": 16_384,
-            "max_num_seqs": 8,
+            "max_num_seqs": 6,
             "kv_cache_memory_bytes": 17_716_740_096,
         }
         self.assertEqual(kv_capacity.required_kv_cache_bytes(geo, sizing, 5, 17_716_740_096),
-                         8_421_422_080)
+                         6_533_995_520)
         self.assertEqual(kv_capacity.required_kv_cache_bytes(
             geo, {**sizing, "max_num_seqs": 32}, 5, 17_716_740_096), 17_716_740_096)
-        eight = kv_capacity.capacity(
-            geo, {**sizing, "kv_cache_memory_bytes": 8_421_422_080}, 5)
-        self.assertEqual(eight["pool_blocks"], 36_962)
-        self.assertEqual(eight["full_contexts"], 8)
-        self.assertEqual(eight["every_sequence_tokens"], 1_048_576)
+        six = kv_capacity.capacity(
+            geo, {**sizing, "kv_cache_memory_bytes": 6_533_995_520}, 5)
+        self.assertEqual(six["pool_blocks"], 28_678)
+        self.assertEqual(six["full_contexts"], 6)
+        self.assertEqual(six["every_sequence_tokens"], 1_048_576)
 
     def test_site_profile_pool_is_the_computed_minimum(self):
-        """The christop site profile's fixed pool is exactly what eight streams need,
-        so the remaining 8.66 GiB of the upstream 16.5 GiB pool goes back to the host.
+        """The christop site profile's fixed pool is exactly what six streams need,
+        so the remaining 10.41 GiB of the upstream 16.5 GiB pool goes back to the host.
 
         The running site profile carries topology only; the parent's
-        ``common.max_request`` (8) is what lands on ``--max-num-seqs``."""
+        ``engines.christop.max_request`` (6) is what lands on ``--max-num-seqs``."""
         profile = json.loads((ROOT / "config/site-tp4-ring.json").read_text())
         self.assertFalse(
             {"--max-num-seqs", "--kv-cache-memory-bytes"} & set(profile.get("serve_options") or {})
         )
-        streams = 8
+        streams = 6
         geo = kv_capacity.geometry(MODEL, block_size=256, drafts=5)
         sizing = {
             "max_model_len": 1_048_576,
@@ -144,7 +144,7 @@ class CapacityTest(unittest.TestCase):
             "kv_cache_memory_bytes": 17_716_740_096,
         }
         self.assertEqual(kv_capacity.required_kv_cache_bytes(geo, sizing, 5, 17_716_740_096),
-                         8_421_422_080)
+                         6_533_995_520)
 
 
 if __name__ == "__main__":

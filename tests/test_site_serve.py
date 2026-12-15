@@ -27,7 +27,7 @@ def rendered(argv):
 
 def params(**overrides):
     values = {
-        "DS41F_MAX_NUM_SEQS": "8",
+        "DS41F_MAX_NUM_SEQS": "6",
         "DS41F_MAX_MODEL_LEN": "1048576",
         "DS41F_MAX_NEW_TOKENS": "65536",
         "DS41F_THINKING_TOKEN_BUDGET": "32768",
@@ -36,9 +36,9 @@ def params(**overrides):
         "DS41F_MAX_IMAGES_PER_REQUEST": "67",
         "DS41F_DEFAULT_ENABLE_THINKING": "false",
         "DS41F_REASONING_EFFORT": "50",
-        "MODEL_DIR": "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-        "MODEL_CONTAINER_PATH": "/models/DeepSeek-V4.1-Flash-1017",
-        "IMAGE": "spark-ds41f:o1129",
+        "MODEL_DIR": "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "MODEL_CONTAINER_PATH": "/models/DeepSeek-V4.1-Flash-1214",
+        "IMAGE": "spark-ds41f:1214",
         "API_KEY": "deepseek",
         "PORT": "8888",
         "_site": {},
@@ -55,41 +55,41 @@ class SiteServeTest(unittest.TestCase):
     def setUp(self):
         self.base = [
             "docker", "run", "-d", "--volume", "/old/hub:/hub:ro",
-            "spark-ds41f:o1129", *rendered(None)["serve_args"],
+            "spark-ds41f:1214", *rendered(None)["serve_args"],
         ]
 
     def test_parent_model_path_replaces_the_recipe_hub_snapshot(self):
         argv = site_serve.render(self.base, params(), MODEL)
-        image_at = argv.index("spark-ds41f:o1129")
+        image_at = argv.index("spark-ds41f:1214")
+        self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1214")
+        self.assertIn(
+            "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1214:"
+            "/models/DeepSeek-V4.1-Flash-1214:ro",
+            argv,
+        )
+        self.assertNotIn("/old/hub:/hub:ro", argv)
+
+    def test_each_checkpoint_gets_its_own_container_path(self):
+        previous = params(
+            MODEL_DIR="/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            MODEL_CONTAINER_PATH="/models/DeepSeek-V4.1-Flash-1017")
+        argv = site_serve.render(self.base, previous, MODEL)
+        image_at = argv.index("spark-ds41f:1214")
         self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1017")
         self.assertIn(
             "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017:"
             "/models/DeepSeek-V4.1-Flash-1017:ro",
             argv,
         )
-        self.assertNotIn("/old/hub:/hub:ro", argv)
 
-    def test_each_checkpoint_gets_its_own_container_path(self):
-        heretic = params(
-            MODEL_DIR="/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017-heretic",
-            MODEL_CONTAINER_PATH="/models/DeepSeek-V4.1-Flash-1017-heretic")
-        argv = site_serve.render(self.base, heretic, MODEL)
-        image_at = argv.index("spark-ds41f:o1129")
-        self.assertEqual(argv[image_at + 1], "/models/DeepSeek-V4.1-Flash-1017-heretic")
-        self.assertIn(
-            "/opt/models/deepseek-ai/DeepSeek-V4.1-Flash-1017-heretic:"
-            "/models/DeepSeek-V4.1-Flash-1017-heretic:ro",
-            argv,
-        )
-
-    def test_eight_streams_get_the_computed_pool_and_derived_rows(self):
+    def test_six_streams_get_the_computed_pool_and_derived_rows(self):
         argv = site_serve.render(self.base, params(), MODEL)
-        self.assertEqual(value(argv, "--max-num-seqs"), "8")
-        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "8421422080")
-        self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "48")
-        self.assertEqual(value(argv, "--long-prefill-token-threshold"), "16336")
+        self.assertEqual(value(argv, "--max-num-seqs"), "6")
+        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "6533995520")
+        self.assertEqual(value(argv, "--max-cudagraph-capture-size"), "36")
+        self.assertEqual(value(argv, "--long-prefill-token-threshold"), "16348")
         self.assertEqual(json.loads(value(argv, "--compilation-config"))["cudagraph_capture_sizes"],
-                         recipe.capture_sizes(48))
+                         recipe.capture_sizes(36))
 
     def test_business_limits_reach_the_native_flags(self):
         argv = site_serve.render(self.base, params(), MODEL)
@@ -103,6 +103,40 @@ class SiteServeTest(unittest.TestCase):
         self.assertIs(template["enable_thinking"], False)
         self.assertEqual(template["reasoning_effort"], 50)
         self.assertEqual(value(argv, "--api-key"), "deepseek")
+
+    def test_default_glp_serves_stock_and_weightless(self):
+        import spark_ds41f as spark
+
+        cluster = rendered(None)
+        node = {
+            "name": "spark-a",
+            "rank": 0,
+            "head": True,
+            "management_ip": "192.168.2.180",
+            "control_ip": "192.168.2.180",
+        }
+        argv = site_serve.render(
+            spark.rendered_docker_command(cluster, node),
+            params(),
+            MODEL,
+        )
+        names_at = argv.index("--served-model-name") + 1
+        self.assertEqual(
+            argv[names_at:names_at + 2],
+            ["deepseek-v4.1-flash", "deepseek-v4.1-flash-weightless"],
+        )
+        env = {
+            argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1]
+            for i, token in enumerate(argv[:-1])
+            if token == "--env"
+        }
+        self.assertEqual(env["WEIGHTLESS_STEER_ALPHA"], "0.65")
+        self.assertEqual(env["WEIGHTLESS_STEER_MODEL"], "deepseek-v4.1-flash-weightless")
+        self.assertEqual(env["WEIGHTLESS_STEER_PATH"], "/glp/vector.gguf")
+        self.assertIn(
+            "Mike7jaz--DeepSeek-V4.1-Flash-1214-abliterated-cyber-GLP-27-L11-37-a0.65",
+            " ".join(argv),
+        )
 
     def test_thirty_two_streams_keep_the_upstream_pool(self):
         argv = site_serve.render(self.base, params(DS41F_MAX_NUM_SEQS="32"), MODEL)
@@ -145,7 +179,7 @@ class SiteServeTest(unittest.TestCase):
             "docker", "run", "-d", "--env", "GLOO_SOCKET_IFNAME=enP7s7",
             "--env", "TP_SOCKET_IFNAME=enP7s7", "--env", "NCCL_SOCKET_IFNAME=enP7s7",
             "--env", "NCCL_IB_SUBNET_PREFIX_LEN=24", "--env", "NCCL_IB_GID_INDEX=3",
-            "--env", "VLLM_HOST_IP=192.168.2.180", "spark-ds41f:o1129",
+            "--env", "VLLM_HOST_IP=192.168.2.180", "spark-ds41f:1214",
         ], {
             "GLOO_SOCKET_IFNAME": "",
             "TP_SOCKET_IFNAME": "",
