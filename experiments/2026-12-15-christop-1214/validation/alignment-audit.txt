@@ -1,0 +1,33 @@
+Christop 1214 adaptation alignment audit — 2026-12-15T18:23:37+08:00
+Scope: official tag 585cf27ce vs working release/1215; current recipe env/argv/template; all four live ranks.
+
+== [1] local recipe/config audit ==
+== env diff current site vs official-only ==
+added ['WEIGHTLESS_STEER_ALPHA', 'WEIGHTLESS_STEER_MODEL', 'WEIGHTLESS_STEER_PATH']
+removed []
+total current env 75 official 72
+== argv diff current site vs official-only ==
+insert official [] -> current ['deepseek-v4.1-flash-weightless']
+== template vs resolved recipe environment ==
+template keys 75 unique 75
+template-only []
+recipe-only []
+compared values for 75 common keys
+== top-level config differences (parsed) ==
+only current glp
+glp keys now ['served_model_name', 'alpha', 'repo', 'revision', 'file', 'sha256', 'notes']
+
+== [2] local render vs four live ranks ==
+source defaults: parent generation_defaults {'temperature': 1.0, 'top_p': 1.0} glp generation_defaults None
+fixed template keys 75 managed keys 39 WEIGHTLESS_STEER_GENERATION_DEFAULTS in merged env? False
+rank0 spark-a: expected_env=81 actual_env=111 missing=[] extra=['CRIU_CUDA_PLUGIN_DIR', 'CUDA_HOME', 'CUDA_VERSION', 'DEBIAN_FRONTEND', 'LD_LIBRARY_PATH', 'NVARCH', 'NVIDIA_DRIVER_CAPABILITIES', 'NVIDIA_REQUIRE_CUDA', 'NVIDIA_VISIBLE_DEVICES', 'NV_CUDA_CUDART_VERSION', 'PATH', 'PYTHONPATH', 'SPARKNET_ROCE_CACHE_DIR', 'TORCH_CUDA_ARCH_LIST', 'TORCH_DISABLE_NATIVE_JIT', 'UV_CACHE_DIR', 'UV_COMPILE_BYTECODE', 'UV_HTTP_TIMEOUT', 'UV_INDEX_STRATEGY', 'UV_LINK_MODE', 'UV_OVERRIDE', 'UV_PYTHON_INSTALL_DIR', 'VLLM_BUILD_COMMIT', 'VLLM_BUILD_PIPELINE', 'VLLM_BUILD_URL', 'VLLM_CUDA_COMPATIBILITY_PATH', 'VLLM_ENABLE_CUDA_COMPATIBILITY', 'VLLM_IMAGE_TAG', 'VLLM_NATIVE_CACHE_DIR', 'VLLM_USAGE_SOURCE'] value_mismatch=[]
+raw image/model: ['spark-ds41f:1214'] 
+final image in argv: ['spark-ds41f:o1215']
+    raw   {"temperature":1.0,"top_p":1.0}
+    final {"max_new_tokens":65536,"repetition_detection":{"max_pattern_size":64,"min_count":3,"min_pattern_size":5},"temperature":1.0,"thinking_token_budget":32768,"top_p":1.0}
+rank1 spark-b: expected_env=81 actual_env=111 missing=[] extra=['CRIU_CUDA_PLUGIN_DIR', 'CUDA_HOME', 'CUDA_VERSION', 'DEBIAN_FRONTEND', 'LD_LIBRARY_PATH', 'NVARCH', 'NVIDIA_DRIVER_CAPABILITIES', 'NVIDIA_REQUIRE_CUDA', 'NVIDIA_VISIBLE_DEVICES', 'NV_CUDA_CUDART_VERSION', 'PATH', 'PYTHONPATH', 'SPARKNET_ROCE_CACHE_DIR', 'TORCH_CUDA_ARCH_LIST', 'TORCH_DISABLE_NATIVE_JIT', 'UV_CACHE_DIR', 'UV_COMPILE_BYTECODE', 'UV_HTTP_TIMEOUT', 'UV_INDEX_STRATEGY', 'UV_LINK_MODE', 'UV_OVERRIDE', 'UV_PYTHON_INSTALL_DIR', 'VLLM_BUILD_COMMIT', 'VLLM_BUILD_PIPELINE', 'VLLM_BUILD_URL', 'VLLM_CUDA_COMPATIBILITY_PATH', 'VLLM_ENABLE_CUDA_COMPATIBILITY', 'VLLM_IMAGE_TAG', 'VLLM_NATIVE_CACHE_DIR', 'VLLM_USAGE_SOURCE'] value_mismatch=[]
+rank2 spark-c: expected_env=81 actual_env=111 missing=[] extra=['CRIU_CUDA_PLUGIN_DIR', 'CUDA_HOME', 'CUDA_VERSION', 'DEBIAN_FRONTEND', 'LD_LIBRARY_PATH', 'NVARCH', 'NVIDIA_DRIVER_CAPABILITIES', 'NVIDIA_REQUIRE_CUDA', 'NVIDIA_VISIBLE_DEVICES', 'NV_CUDA_CUDART_VERSION', 'PATH', 'PYTHONPATH', 'SPARKNET_ROCE_CACHE_DIR', 'TORCH_CUDA_ARCH_LIST', 'TORCH_DISABLE_NATIVE_JIT', 'UV_CACHE_DIR', 'UV_COMPILE_BYTECODE', 'UV_HTTP_TIMEOUT', 'UV_INDEX_STRATEGY', 'UV_LINK_MODE', 'UV_OVERRIDE', 'UV_PYTHON_INSTALL_DIR', 'VLLM_BUILD_COMMIT', 'VLLM_BUILD_PIPELINE', 'VLLM_BUILD_URL', 'VLLM_CUDA_COMPATIBILITY_PATH', 'VLLM_ENABLE_CUDA_COMPATIBILITY', 'VLLM_IMAGE_TAG', 'VLLM_NATIVE_CACHE_DIR', 'VLLM_USAGE_SOURCE'] value_mismatch=[]
+rank3 spark-d: expected_env=81 actual_env=111 missing=[] extra=['CRIU_CUDA_PLUGIN_DIR', 'CUDA_HOME', 'CUDA_VERSION', 'DEBIAN_FRONTEND', 'LD_LIBRARY_PATH', 'NVARCH', 'NVIDIA_DRIVER_CAPABILITIES', 'NVIDIA_REQUIRE_CUDA', 'NVIDIA_VISIBLE_DEVICES', 'NV_CUDA_CUDART_VERSION', 'PATH', 'PYTHONPATH', 'SPARKNET_ROCE_CACHE_DIR', 'TORCH_CUDA_ARCH_LIST', 'TORCH_DISABLE_NATIVE_JIT', 'UV_CACHE_DIR', 'UV_COMPILE_BYTECODE', 'UV_HTTP_TIMEOUT', 'UV_INDEX_STRATEGY', 'UV_LINK_MODE', 'UV_OVERRIDE', 'UV_PYTHON_INSTALL_DIR', 'VLLM_BUILD_COMMIT', 'VLLM_BUILD_PIPELINE', 'VLLM_BUILD_URL', 'VLLM_CUDA_COMPATIBILITY_PATH', 'VLLM_ENABLE_CUDA_COMPATIBILITY', 'VLLM_IMAGE_TAG', 'VLLM_NATIVE_CACHE_DIR', 'VLLM_USAGE_SOURCE'] value_mismatch=[]
+
+== [3] regression suites ==
+christop adaptation 362 tests OK; broader site_defaults/running_images/image_distribution/memguard/release_tests/quality_stop/controls_digest 87 tests OK; render_docs --check rc=0

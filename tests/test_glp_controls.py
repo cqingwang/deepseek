@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -147,6 +148,30 @@ class BenchIdentityGlpTest(unittest.TestCase):
 
 
 class SiteGlpDefaultsTest(unittest.TestCase):
+    def test_fixed_env_template_matches_resolved_recipe_environment(self):
+        """Every fixed env key and value is generated from the current recipe.
+
+        Guards against stale or duplicated defaults surviving in the template
+        after a recipe change (the previous weightless temperature drift was
+        exactly such a second copy).
+        """
+        cluster = json.loads((ROOT / "config/cluster.json").read_text(encoding="utf-8"))
+        rendered = recipe.resolve(cluster, "tp4-ring")["environment"]
+        template = {}
+        for line_number, raw in enumerate(
+            (ROOT / ".env.christop.example").read_text(encoding="utf-8").splitlines(), 1
+        ):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens = shlex.split(line, comments=True, posix=True)
+            self.assertEqual(len(tokens), 1, (line_number, tokens))
+            key, sep, value = tokens[0].partition("=")
+            self.assertTrue(sep and key, (line_number, raw))
+            self.assertNotIn(key, template, f"duplicate template key {key}")
+            template[key] = value
+        self.assertEqual(template, rendered)
+
     def test_weightless_inherits_stock_generation_defaults_without_an_override(self):
         """Keep one factory default for stock and weightless.
 
