@@ -2,11 +2,12 @@
 """Render the parent site's business parameters onto christop's own serve argv.
 
 christop's ``bin/spark render`` produces the recipe/site profile's argv. The
-parent ``spark/config.yaml`` still owns the site's business limits
-(``common.max_request``/``max_token``/``max_tokens``/``max_num_batched_tokens``/
-``default_thinking``/``reasoning_effort`` and ``engines.<target>.*``). Those are
+parent ``spark/config.yaml`` owns the business limits at target scope:
+``engines.christop.max_request``/``max_token``/``max_tokens``/
+``max_num_batched_tokens``/``default_thinking``/``reasoning_effort``. These are
 not vLLM flags of the same name, so this maps them to the native CLI values the
-way the parent launcher does, without reading any other target's source:
+way the parent launcher does, without reading any other target's source or a
+common business-limit fallback:
 
   max_request                 -> --max-num-seqs
   max_token                   -> --max-model-len
