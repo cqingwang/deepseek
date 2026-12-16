@@ -113,6 +113,34 @@ class SiteServeTest(unittest.TestCase):
         self.assertEqual(json.loads(value(argv, "--compilation-config"))["cudagraph_capture_sizes"],
                          recipe.capture_sizes(36))
 
+    def test_six_streams_reduce_the_gpu_admission_guard_with_the_smaller_kv_pool(self):
+        """vLLM checks free memory against gpu_memory_utilization even with explicit KV.
+
+        Keep its startup budget equal to the upstream recipe budget minus the KV
+        bytes returned to the host.  The official 0.82 guard (102.73 GiB) rejects
+        all four nodes while q4 is online; the six-stream guard must fit their
+        measured 95.04..97.01 GiB free without changing the actual KV allocation.
+        """
+        argv = site_serve.render(self.base, params(), MODEL)
+        self.assertEqual(value(self.base, "--gpu-memory-utilization"), "0.82")
+        self.assertEqual(value(argv, "--gpu-memory-utilization"), "0.7368")
+        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "6533995520")
+        self.assertEqual(value(argv, "--max-num-seqs"), "6")
+        budget_gib = 125.29 * float(value(argv, "--gpu-memory-utilization"))
+        self.assertLessEqual(budget_gib, 95.04)
+        self.assertGreater(budget_gib, 95.04 - 3.0)
+
+    def test_full_upstream_pool_keeps_the_recipe_gpu_admission_guard(self):
+        argv = site_serve.render(self.base, params(DS41F_MAX_NUM_SEQS="32"), MODEL)
+        self.assertEqual(value(argv, "--kv-cache-memory-bytes"), "17716740096")
+        self.assertEqual(value(argv, "--gpu-memory-utilization"), "0.82")
+
+    def test_invalid_upstream_gpu_admission_guard_is_refused(self):
+        base = list(self.base)
+        base[base.index("--gpu-memory-utilization") + 1] = "not-a-fraction"
+        with self.assertRaisesRegex(site_serve.ParameterError, "--gpu-memory-utilization"):
+            site_serve.render(base, params(), MODEL)
+
     def test_business_limits_reach_the_native_flags(self):
         argv = site_serve.render(self.base, params(), MODEL)
         self.assertEqual(value(argv, "--max-model-len"), "1048576")

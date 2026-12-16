@@ -40,6 +40,7 @@ Parameters come from ``DS41F_*`` environment variables, which the parent
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 import json
 import os
 import shlex
@@ -55,6 +56,49 @@ import recipe  # noqa: E402
 
 class ParameterError(ValueError):
     """A business parameter that cannot be rendered onto the argv."""
+
+
+# vLLM also consults ``gpu_memory_utilization`` as an admission guard when the
+# actual KV allocation is pinned by ``--kv-cache-memory-bytes``.  The recipe's
+# 0.82 budgets the official tp4-ring pool on this GB10 usable memory (the total
+# reported by vLLM's memory snapshot).  When the site replaces that pool with a
+# smaller derived one, the KV bytes returned to the host must reduce the guard
+# too; otherwise a six-stream site is rejected for memory it no longer uses.
+GB10_USABLE_GPU_MEMORY_GIB = Decimal("125.29")
+ADMISSION_UTILIZATION_QUANTUM = Decimal("0.0001")
+
+
+def admission_gpu_memory_utilization(
+    upstream_utilization: str,
+    upstream_kv_bytes: int,
+    site_kv_bytes: int,
+) -> str:
+    """Keep vLLM's startup guard equal to the recipe budget minus KV savings."""
+    try:
+        upstream = Decimal(upstream_utilization)
+    except InvalidOperation as error:
+        raise ParameterError(
+            f"--gpu-memory-utilization must be a number, got {upstream_utilization!r}"
+        ) from error
+    if not upstream.is_finite() or not Decimal(0) < upstream <= Decimal(1):
+        raise ParameterError(
+            f"--gpu-memory-utilization must be in (0, 1], got {upstream_utilization!r}"
+        )
+    saved_bytes = max(0, upstream_kv_bytes - site_kv_bytes)
+    if saved_bytes == 0:
+        return upstream_utilization
+    total_bytes = GB10_USABLE_GPU_MEMORY_GIB * (1 << 30)
+    adjusted = upstream - Decimal(saved_bytes) / total_bytes
+    if adjusted <= 0:
+        raise ParameterError(
+            "site KV pool exceeds the upstream GPU memory budget by more than "
+            "the available GPU memory"
+        )
+    # Round the fraction down: this is a startup admission guard, so the
+    # rendered budget never exceeds the upstream budget minus actual KV savings.
+    return format(
+        adjusted.quantize(ADMISSION_UTILIZATION_QUANTUM, rounding=ROUND_FLOOR), "f"
+    )
 
 
 def _positive(name: str, raw: str) -> int:
@@ -348,6 +392,12 @@ def render(
         "kv_cache_memory_bytes": upstream_kv_bytes,
     }
     kv_bytes = kv_capacity.required_kv_cache_bytes(geometry, sizing, drafts, upstream_kv_bytes)
+    upstream_utilization = _value(argv, "--gpu-memory-utilization")
+    if upstream_utilization is None:
+        raise ParameterError("--gpu-memory-utilization is missing from the rendered argv")
+    admission_utilization = admission_gpu_memory_utilization(
+        upstream_utilization, upstream_kv_bytes, kv_bytes
+    )
 
     generation = _json_object(
         "--override-generation-config", _value(argv, "--override-generation-config") or "{}")
@@ -382,6 +432,7 @@ def render(
     rendered = _set(rendered, "--max-num-seqs", str(streams))
     rendered = _set(rendered, "--max-num-batched-tokens", str(batched))
     rendered = _set(rendered, "--kv-cache-memory-bytes", str(kv_bytes))
+    rendered = _set(rendered, "--gpu-memory-utilization", admission_utilization)
     rendered = _set(rendered, "--max-cudagraph-capture-size", str(rows))
     rendered = _set(rendered, "--long-prefill-token-threshold", str(threshold))
     rendered = _set(rendered, "--limit-mm-per-prompt",
